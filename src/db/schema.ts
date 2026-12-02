@@ -170,6 +170,28 @@ export const securityEvents = pgTable(
   (t) => [index("security_events_at_idx").on(t.at), index("security_events_ip_idx").on(t.ip, t.at)],
 );
 
+/**
+ * 서버에서 난 오류 기록. 사용자가 "문제가 발생했습니다" 화면을 본 일을 본사가 나중에 확인할 수 있게 한다.
+ * 개인정보가 섞이지 않도록 경로(쿼리 제외)와 오류 이름·메시지 앞부분만 남긴다. 지점과 무관하므로 RLS 를 걸지 않는다.
+ */
+export const errorLogs = pgTable(
+  "error_logs",
+  {
+    id: id(),
+    at: timestamp("at", { withTimezone: true }).notNull().defaultNow(),
+    /** 화면 렌더링·서버 액션·API 중 어디서 났는지 */
+    source: text("source").notNull(),
+    method: text("method"),
+    path: text("path").notNull(),
+    name: text("name"),
+    message: text("message").notNull(),
+    /** 사용자 화면에 보이는 오류 번호(digest). 사용자가 불러 주면 이 값으로 찾는다 */
+    digest: text("digest"),
+    commit: text("commit"),
+  },
+  (t) => [index("error_logs_at_idx").on(t.at)],
+);
+
 export const seats = pgTable(
   "seats",
   {
@@ -581,6 +603,30 @@ export const staffProfiles = pgTable("staff_profiles", {
   updatedAt: updatedAt(),
 }, (t) => [branchRls("staff_profiles", t.branchId, true)]).enableRLS();
 
+/**
+ * 시급 이력. 시급은 "언제부터" 가 있어야 한다 — 직원 정보에 숫자 하나만 두면 시급을 올리는 순간
+ * 이미 지나간 달의 예상 급여·급여 기초자료까지 새 시급으로 다시 계산된다.
+ * 어느 날의 근무에는 그날 이전에 시작한 가장 늦은 줄의 시급을 쓴다.
+ */
+export const staffRateHistory = pgTable(
+  "staff_rate_history",
+  {
+    id: id(),
+    branchId: uuid("branch_id")
+      .notNull()
+      .references(() => branches.id, { onDelete: "cascade" }),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    effectiveFrom: date("effective_from").notNull(),
+    /** 비어 있으면 그때부터 시급을 정하지 않은 것 */
+    hourlyRate: integer("hourly_rate"),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    createdAt: createdAt(),
+  },
+  (t) => [branchRls("staff_rate_history", t.branchId), uniqueIndex("staff_rate_history_uq").on(t.branchId, t.userId, t.effectiveFrom)],
+).enableRLS();
+
 export const shiftSlots = pgTable(
   "shift_slots",
   {
@@ -750,6 +796,10 @@ export const eventOutbox = pgTable(
     status: text("status").$type<OutboxStatus>().notNull().default("pending"),
     attempts: integer("attempts").notNull().default(0),
     lastError: text("last_error"),
+    /** 이미 받은 웹훅(id). 일부만 실패했을 때 다시 보내면서 받은 곳에 또 보내지 않는다 */
+    deliveredTo: jsonb("delivered_to").$type<string[]>().notNull().default([]),
+    /** 실패 뒤 다시 보낼 시각. 비어 있으면 바로 보낸다 */
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }),
     createdAt: createdAt(),
     sentAt: timestamp("sent_at", { withTimezone: true }),
   },

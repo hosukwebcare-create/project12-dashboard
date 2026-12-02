@@ -19,9 +19,13 @@ const isBlank = (v: unknown) => v === undefined || v === null || (typeof v === "
 export function validateCustomValues(defs: CustomFieldSpec[], raw: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   for (const d of defs) {
-    const v = raw[d.key];
+    // 체크박스(예/아니오, 여러 개 선택)는 체크하지 않으면 값이 전송되지 않는다. 폼이 같은 이름의 빈 값을 하나 같이 보내
+    // "이 칸은 폼에 있었고 비어 있다"를 알린다 — 그 빈 값은 선택이 아니므로 걸러낸다
+    const posted = raw[d.key];
+    const v = Array.isArray(posted) ? posted.filter((x) => x !== "") : posted;
     if (d.type === "boolean") {
-      out[d.key] = v === true || v === "true" || v === "on" || v === "1";
+      const last = Array.isArray(v) ? v[v.length - 1] : v;
+      out[d.key] = last === true || last === "true" || last === "on" || last === "1";
       continue;
     }
     if (isBlank(v)) {

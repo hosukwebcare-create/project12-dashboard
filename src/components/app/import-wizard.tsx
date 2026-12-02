@@ -22,7 +22,13 @@ export function ImportWizard({ fields }: Props) {
   const [pending, start] = useTransition();
 
   async function readFile(file: File) {
-    setText(await file.text());
+    // 한글 엑셀의 "CSV (쉼표로 분리)"는 UTF-8 이 아니라 CP949 로 저장된다. UTF-8 로만 읽으면 머리글·이름이 깨져 아무것도 매핑되지 않는다
+    const bytes = await file.arrayBuffer();
+    try {
+      setText(new TextDecoder("utf-8", { fatal: true }).decode(bytes));
+    } catch {
+      setText(new TextDecoder("euc-kr").decode(bytes));
+    }
   }
 
   function parse() {

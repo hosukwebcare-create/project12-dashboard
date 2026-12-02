@@ -99,13 +99,15 @@ function Cells({ day, o, onToggle }: { day: MealGrid["days"][number]; o?: { lunc
     const on = o?.[meal] ?? false;
     return (
       <td className={cn("border-t border-l px-0.5 py-0.5 text-center", !available && "bg-muted", day.locked && available && "bg-muted/50")}>
-        {available ? (
+        {/* 주문을 받은 뒤 휴무일로 바뀐 날: 새 주문은 못 넣지만, 남아 있는 주문은 보여 주고 취소할 수 있어야 한다 */}
+        {available || on ? (
           <button
             type="button"
             onClick={() => onToggle(meal, on)}
             aria-pressed={on}
-            aria-label={`${day.date} ${meal === "lunch" ? "중식" : "석식"}`}
-            className={cn("size-6 rounded-sm border text-[10px] font-semibold transition-colors", on ? "border-foreground bg-foreground text-background" : "border-border bg-card text-transparent hover:bg-muted", day.locked && "opacity-60")}
+            aria-label={`${day.date} ${meal === "lunch" ? "중식" : "석식"}${available ? "" : " (주문할 수 없는 날 · 취소만 가능)"}`}
+            title={available ? undefined : "주문할 수 없는 날에 남아 있는 주문입니다. 눌러서 취소하세요"}
+            className={cn("size-6 rounded-sm border text-[10px] font-semibold transition-colors", on ? "border-foreground bg-foreground text-background" : "border-border bg-card text-transparent hover:bg-muted", day.locked && "opacity-60", !available && "border-destructive bg-destructive text-white")}
           >
             {meal === "lunch" ? "L" : "D"}
           </button>

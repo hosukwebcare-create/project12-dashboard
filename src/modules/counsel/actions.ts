@@ -1,6 +1,6 @@
 "use server";
 
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { revalidatePath } from "next/cache";
 import type { CounselLogType } from "@/db/schema";
 import { toMessage, type ActionState } from "@/lib/action-utils";
@@ -10,7 +10,7 @@ import { addComment, upsertLog } from "./repo";
 export type SaveLogState = ActionState & { logId?: string };
 
 export async function saveLogAction(_prev: SaveLogState, fd: FormData): Promise<SaveLogState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const field = String(fd.get("field") ?? "") as "issue" | "resolution";
     const logType = String(fd.get("logType") ?? "weekly") as CounselLogType;
@@ -33,7 +33,7 @@ export async function saveLogAction(_prev: SaveLogState, fd: FormData): Promise<
 }
 
 export async function addCommentAction(_prev: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const logId = String(fd.get("logId") ?? "");
     try {

@@ -48,4 +48,14 @@ describe("validateCustomValues", () => {
   it("문자열 하나로 온 multiselect도 배열로 받는다", () => {
     expect(validateCustomValues(defs, { target_score: 1, subjects: "화학" }).subjects).toEqual(["화학"]);
   });
+
+  it("체크를 모두 풀면 그 칸이 비워진다 — 폼이 보내는 빈 자리표시 값('')을 선택지로 세지 않는다", () => {
+    // 폼은 체크박스 묶음 앞에 빈 값을 하나 같이 보낸다(아무것도 안 고르면 키 자체가 안 가서 예전 값이 남는다)
+    const base = { target_score: 90 }; // 필수 칸
+    expect(validateCustomValues(defs, { ...base, subjects: "" }).subjects).toBeNull();
+    expect(validateCustomValues(defs, { ...base, subjects: ["", "물리"] }).subjects).toEqual(["물리"]);
+    expect(validateCustomValues(defs, { ...base, bus: "" }).bus).toBe(false);
+    expect(validateCustomValues(defs, { ...base, bus: ["", "on"] }).bus).toBe(true);
+  });
 });
+

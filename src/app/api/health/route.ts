@@ -3,7 +3,9 @@ import { join } from "node:path";
 import { sql } from "drizzle-orm";
 import { NextResponse } from "next/server";
 import { db } from "@/db/client";
+import { sessionSecretOk } from "@/lib/auth/session";
 import { dbRoleStatus } from "@/lib/db-role";
+import { healthProblems } from "@/lib/health";
 import { schedulerRunning } from "@/lib/scheduler";
 
 export const dynamic = "force-dynamic";
@@ -36,9 +38,13 @@ export async function GET() {
     const schema = await schemaStatus();
     // localTime 은 시간대 설정을 눈으로 확인하려고 넣었다. 서버가 UTC 로 돌면 화면의 '오늘'이 하루 어긋난다.
     const now = new Date();
+    // 세션 키가 없거나 마이그레이션이 뒤처진 서버는 떠 있어도 쓸 수 없다 → 503 으로 배포를 통과시키지 않는다
+    const problems = healthProblems({ sessionSecretOk: sessionSecretOk(), schema });
+    if (problems.length > 0) console.error(`[health] 쓸 수 없는 상태: ${problems.join(", ")}`);
     return NextResponse.json({
-      ok: true,
+      ok: problems.length === 0,
       db: true,
+      problems: problems.length > 0 ? problems : undefined,
       latencyMs,
       rls,
       schema,
@@ -48,7 +54,7 @@ export async function GET() {
       scheduler: schedulerRunning(),
       // 어느 커밋이 떠 있는지. Railway 가 배포 시 넣어 주는 값이고, 다른 환경은 GIT_COMMIT 으로 넘긴다
       commit: (process.env.RAILWAY_GIT_COMMIT_SHA ?? process.env.GIT_COMMIT ?? "").slice(0, 7) || undefined,
-    });
+    }, { status: problems.length === 0 ? 200 : 503 });
   } catch (e) {
     // 오류 원문(접속 주소·계정 이름이 섞일 수 있다)은 밖으로 내보내지 않고 서버 로그에만 남긴다
     console.error("[health] DB 확인 실패", e instanceof Error ? e.message : e);

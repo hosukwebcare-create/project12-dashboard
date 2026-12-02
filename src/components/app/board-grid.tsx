@@ -55,9 +55,8 @@ export function BoardGrid({ branchId, token, initial, refreshMs = 60000 }: { bra
 
   // 라운딩 표와 같은 순서·같은 키로 줄을 만든다(라운딩 칸은 항목 키와 상관없이 round 로 쌓인다)
   const rowsPerDay = dayColumns(data.items, data.roundsPerDay).map((c) => ({ key: c.itemKey, roundNo: c.roundNo, label: c.label }));
-  const today = new Date();
-  const todayKey = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
-  const visibleDays = data.days.filter((d) => d <= todayKey);
+  // 오늘은 서버가 알려 준 날짜로 판단한다. 모니터용 기기(TV 스틱 등)는 시계·시간대가 틀린 일이 흔하다
+  const visibleDays = data.days.filter((d) => d <= data.today);
   const cellW = data.seats.length > 40 ? 26 : data.seats.length > 25 ? 32 : 40;
 
   return (

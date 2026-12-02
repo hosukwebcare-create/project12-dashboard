@@ -12,7 +12,7 @@ export function SeatAssignForm({ memberId, currentSeatId, seats }: { memberId: s
     <form action={action} className="space-y-2">
       <input type="hidden" name="id" value={memberId} />
       <div className="flex gap-2">
-        <select name="seatId" defaultValue={currentSeatId ?? ""} className="h-9 flex-1 rounded-md border bg-background px-3 text-sm">
+        <select key={currentSeatId ?? ""} name="seatId" defaultValue={currentSeatId ?? ""} className="h-9 flex-1 rounded-md border bg-background px-3 text-sm">
           <option value="">미배정</option>
           {seats.map((s) => (
             <option key={s.seatId} value={s.seatId} disabled={Boolean(s.memberId) && s.memberId !== memberId}>

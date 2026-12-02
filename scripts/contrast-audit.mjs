@@ -23,6 +23,10 @@ const base = (() => {
 const ROUTES = [
   ["/login", null],
   ["/", "manager"],
+  ["/hq", "hq"],
+  ["/reports", "manager"],
+  ["/search?q=김", "manager"],
+  ["/settings/audit", "manager"],
   ["/members", "manager"],
   ["/counsel/weekly", "manager"],
   ["/counsel/schedule", "manager"],

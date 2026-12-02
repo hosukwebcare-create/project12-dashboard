@@ -1,8 +1,9 @@
-import { and, asc, count, desc, eq, sql } from "drizzle-orm";
+import { and, asc, count, desc, eq, or, sql } from "drizzle-orm";
 import { db as defaultDb, type Db } from "@/db/client";
 import { members, mockExamApplications, mockExamRounds, seats } from "@/db/schema";
 import { MANAGER_ROLES, requireRole, STAFF_ROLES, type Ctx } from "@/lib/auth/ctx";
 import { NotFoundError, ValidationError } from "@/lib/errors";
+import { isRealDate } from "@/lib/rules/import-parsers";
 
 export type RoundInput = { id?: string; yearMonth: string; name: string; price: number };
 export type RoundRow = typeof mockExamRounds.$inferSelect & { appliedCount: number };
@@ -88,7 +89,8 @@ export async function roundGrid(ctx: Ctx, roundId: string, db: Db = defaultDb): 
     .from(members)
     .leftJoin(seats, eq(seats.id, members.seatId))
     .leftJoin(mockExamApplications, and(eq(mockExamApplications.memberId, members.id), eq(mockExamApplications.roundId, roundId)))
-    .where(and(eq(members.branchId, ctx.branchId), eq(members.status, "enrolled")))
+    // 등록 회원 + 이 회차에 신청해 둔 사람. 신청·결제한 뒤 휴원·퇴원한 사람을 빼면 목록의 신청 인원과 어긋나고 그 결제가 입금에서 빠진다
+    .where(and(eq(members.branchId, ctx.branchId), or(eq(members.status, "enrolled"), eq(mockExamApplications.applied, true))))
     .orderBy(sql`${seats.seatNo} asc nulls last`, asc(members.name));
   const grid = rows.map((r) => ({ ...r, applied: r.applied ?? false }));
   const appliedRows = grid.filter((r) => r.applied);
@@ -107,7 +109,8 @@ export async function roundGrid(ctx: Ctx, roundId: string, db: Db = defaultDb): 
       unpaid: appliedRows.length - paid,
       byTrack,
       expectedAmount: appliedRows.length * round.price,
-      paidAmount: appliedRows.reduce((a, r) => a + (r.paidAmount ?? 0), 0),
+      // 받은 돈만 더한다 (결제일이 있는 것)
+      paidAmount: appliedRows.reduce((a, r) => a + (r.paidAt ? (r.paidAmount ?? 0) : 0), 0),
     },
   };
 }
@@ -119,14 +122,15 @@ export async function upsertApplication(ctx: Ctx, input: ApplicationInput, db: D
   const round = await findRound(ctx, input.roundId, db);
   const [m] = await db.select({ id: members.id }).from(members).where(and(eq(members.id, input.memberId), eq(members.branchId, ctx.branchId))).limit(1);
   if (!m) throw new NotFoundError("회원을 찾을 수 없습니다");
-  if (input.paidAt && !/^\d{4}-\d{2}-\d{2}$/.test(input.paidAt)) throw new ValidationError("결제일 형식은 YYYY-MM-DD");
+  if (input.paidAt && !isRealDate(input.paidAt)) throw new ValidationError("결제일이 올바르지 않습니다 (YYYY-MM-DD)");
+  if (input.paidAmount !== null && (!Number.isInteger(input.paidAmount) || input.paidAmount < 0)) throw new ValidationError("결제액은 0 이상의 숫자로 입력하세요");
   const vals = {
     applied: input.applied,
     track: input.applied ? input.track : null,
     subjects: input.applied ? input.subjects : null,
     paidAt: input.applied ? input.paidAt : null,
-    // 결제일만 입력하면 응시료를 결제액으로 본다
-    paidAmount: input.applied && input.paidAt ? (input.paidAmount ?? round.price) : input.applied ? input.paidAmount : null,
+    // 결제일만 입력하면 응시료를 결제액으로 본다. 결제일이 없으면 아직 받은 돈이 아니므로 결제액도 남기지 않는다
+    paidAmount: input.applied && input.paidAt ? (input.paidAmount ?? round.price) : null,
     note: input.note,
   };
   await db

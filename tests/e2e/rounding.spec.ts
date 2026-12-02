@@ -95,9 +95,12 @@ test.describe("태블릿", () => {
 
     // 완료: 빈 칸은 a
     await page.getByRole("button", { name: "R4 열 메뉴" }).click();
+    // 완료 회차 수는 화면을 새로 고치지 않아도 바로 오른다
+    const doneBefore = Number(((await page.getByText(/완료 \d+\/\d+회차/).textContent()) ?? "").match(/완료 (\d+)/)?.[1]);
     await page.getByRole("dialog").getByRole("button", { name: /R4 완료/ }).click();
     await page.getByRole("dialog").getByRole("button", { name: "완료" }).click();
     await expect(page.getByRole("status")).toContainText("R4 완료");
+    await expect(page.getByText(new RegExp(`완료 ${doneBefore + 1}/\\d+회차`))).toBeVisible();
     await expect(page.getByRole("button", { name: "R4 열 메뉴" })).toContainText("완료");
   });
 

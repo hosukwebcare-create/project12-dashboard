@@ -1,6 +1,6 @@
 "use server";
 
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { revalidatePath } from "next/cache";
 import type { MemberFileKind } from "@/db/schema";
 import { toMessage, type ActionState } from "@/lib/action-utils";
@@ -8,7 +8,7 @@ import { getCtx } from "@/lib/auth/ctx";
 import { saveMemberFile } from "./repo";
 
 export async function uploadMemberFileAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const file = fd.get("file");
     if (!(file instanceof File) || file.size === 0) return { error: "파일을 선택하세요" };

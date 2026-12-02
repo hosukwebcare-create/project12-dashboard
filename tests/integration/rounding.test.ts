@@ -3,7 +3,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { db } from "@/db/client";
 import { boardItems, checks, issues, roundingSessions } from "@/db/schema";
 import { ForbiddenError, NotFoundError } from "@/lib/errors";
-import { createMember } from "@/modules/members/repo";
+import { changeStatus, createMember } from "@/modules/members/repo";
 import { listNotifications } from "@/modules/notifications/repo";
 import { clearCheck, completeRound, completeSession, copyPreviousRound, dayCells, daySheet, fillRemaining, saveCell, sheetRows, startSession, todaySessions, upsertCheck } from "@/modules/rounding/repo";
 import { addDays, toDateKey, todayKey } from "@/lib/rules/week";
@@ -375,3 +375,48 @@ describe("하루 표 점검에서 고친 것", () => {
     expect(Object.keys((await dayCells(t.mgrCtx2, DAY)).cells)).toHaveLength(0);
   });
 });
+
+describe("지난 날짜의 표와 명단", () => {
+  beforeEach(resetDb);
+  const PAST = "2026-09-01"; // 항상 지난 날짜
+
+  it("그날 기록이 있는 퇴원 회원은 지난 날짜 표에 남고, 그날 뒤에 등록한 회원은 '회차 완료'로 a 를 받지 않는다", async () => {
+    const t = await seedTwoBranches();
+    const base = { status: "enrolled" as const, memberKind: "student" as const, focusCare: false };
+    const present = await createMember(t.mgrCtx1, { ...base, name: "그날있음", seatId: t.seats1[0].id, enrollment: { startDate: "2026-08-10", endDate: "2026-09-09" } });
+    const left = await createMember(t.mgrCtx1, { ...base, name: "그뒤퇴원", seatId: t.seats1[1].id, enrollment: { startDate: "2026-08-10", endDate: "2026-09-09" } });
+    const later = await createMember(t.mgrCtx1, { ...base, name: "그뒤등록", seatId: t.seats1[2].id, enrollment: { startDate: "2026-10-01", endDate: "2026-10-31" } });
+    const noDates = await createMember(t.mgrCtx1, { ...base, name: "기간모름", seatId: t.seats1[3].id });
+    await upsertCheck(t.asstCtx1, { memberId: present, date: PAST, itemKey: "round", roundNo: 1, grade: "a" });
+    await upsertCheck(t.asstCtx1, { memberId: left, date: PAST, itemKey: "round", roundNo: 1, grade: "b" });
+    await changeStatus(t.mgrCtx1, left, "withdrawn");
+
+    // 표: 지금 등록 회원 + 그날 기록이 있는 사람
+    const sheet = await daySheet(t.asstCtx1, PAST);
+    expect(sheet.members.map((m) => m.name).sort()).toEqual(["그날있음", "그뒤등록", "그뒤퇴원", "기간모름"].sort());
+    expect(sheet.cells[`${left}|round|1`]).toMatchObject({ grade: "b" });
+
+    // R2 완료: 그날 자리에 있을 수 있었던 사람만 a 로 채운다
+    const { patch } = await completeRound(t.asstCtx1, PAST, 2);
+    expect(patch[`${present}|round|2`]).toMatchObject({ grade: "a" });
+    expect(patch[`${left}|round|2`]).toMatchObject({ grade: "a" });
+    expect(patch[`${noDates}|round|2`]).toMatchObject({ grade: "a" }); // 등록기간을 모르면 막지 않는다
+    expect(patch[`${later}|round|2`]).toBeUndefined();
+    const rows = await db.select().from(checks).where(eq(checks.memberId, later));
+    expect(rows).toEqual([]); // 출석도 생기지 않는다
+  });
+
+  it("표를 다시 읽을 때 서버의 오늘 날짜와 명단 지문을 함께 준다 — 열어 둔 화면이 자정·명단 변경을 알아챌 수 있다", async () => {
+    const t = await seedMembers();
+    const today = todayKey();
+    const before = await dayCells(t.asstCtx1, today);
+    expect(before.today).toBe(today);
+    expect((await daySheet(t.asstCtx1, today)).rosterKey).toBe(before.rosterKey);
+    // 회원이 한 명 더 등록되면 지문이 달라진다
+    await createMember(t.mgrCtx1, { name: "새회원", status: "enrolled", seatId: t.seats1[4].id, memberKind: "student", focusCare: false });
+    const after = await dayCells(t.asstCtx1, today);
+    expect(after.rosterKey).not.toBe(before.rosterKey);
+    expect((await daySheet(t.asstCtx1, today)).rosterKey).toBe(after.rosterKey);
+  });
+});
+

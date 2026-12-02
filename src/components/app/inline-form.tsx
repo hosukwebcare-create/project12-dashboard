@@ -30,7 +30,19 @@ export function InlineForm({ action, submitLabel = "저장", className, id, chil
   const formRef = useRef<HTMLFormElement>(null);
   useEffect(() => {
     if (state.ok && !state.error) {
-      formRef.current?.reset();
+      const form = formRef.current;
+      if (form) {
+        // React 는 select 의 defaultValue 를 처음 그릴 때만 적용한다. reset() 은 그 처음 값으로 되돌리므로,
+        // 그대로 두면 저장은 됐는데 화면은 예전 값을 보여 주고, 그 줄을 다시 저장하면 예전 값이 도로 써진다.
+        // 방금 저장한 선택을 기본값으로 삼은 뒤 reset 한다. (form.elements 는 form= 속성으로 묶인 칸도 포함한다)
+        for (const el of Array.from(form.elements)) {
+          if (el instanceof HTMLSelectElement) for (const o of Array.from(el.options)) o.defaultSelected = o.selected;
+        }
+        // 포커스가 있는 숫자 칸에는 React 가 새 기본값을 넣지 않는다. 포커스를 풀어 새로 받은 값이 보이게 한다
+        const active = document.activeElement;
+        if (active instanceof HTMLInputElement && active.form === form) active.blur();
+        form.reset();
+      }
       router.refresh();
     }
   }, [state, router]);

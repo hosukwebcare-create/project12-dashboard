@@ -6,6 +6,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import type { ActionState } from "@/lib/action-utils";
+import { keepInput } from "@/lib/keep-input";
 import { createIssueAction } from "@/modules/issues/actions";
 import type { CustomFieldDef } from "@/modules/settings/repo";
 import { CustomFields } from "./custom-fields";
@@ -13,7 +14,7 @@ import { CustomFields } from "./custom-fields";
 export function IssueForm({ members, customFields = [] }: { members: { id: string; label: string }[]; customFields?: CustomFieldDef[] }) {
   const [state, action, pending] = useActionState<ActionState, FormData>(createIssueAction, {});
   return (
-    <form action={action} className="space-y-4">
+    <form onSubmit={keepInput(action)} className="space-y-4">
       <div className="space-y-1.5">
         <Label htmlFor="memberId">회원 (선택)</Label>
         <select id="memberId" name="memberId" defaultValue="" className="h-9 w-full rounded-md border bg-background px-3 text-sm">

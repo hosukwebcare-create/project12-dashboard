@@ -42,8 +42,9 @@ export async function createBranch(ctx: Ctx, input: CreateBranchInput, db: Db = 
   const seatCount = input.seatCount ?? 0;
   if (!Number.isInteger(seatCount) || seatCount < 0 || seatCount > 500) throw new ValidationError("좌석 수는 0~500");
   const roundsPerDay = input.roundsPerDay ?? 12;
+  if (!Number.isInteger(roundsPerDay) || roundsPerDay < 1 || roundsPerDay > 24) throw new ValidationError("하루 회차 수는 1~24 사이여야 합니다");
   if (input.manager) {
-    if (!/^[a-z0-9_.-]{3,30}$/i.test(input.manager.loginId.trim())) throw new ValidationError("지점장 아이디는 영문·숫자 3~30자");
+    if (!/^[a-z0-9_.-]{2,30}$/i.test(input.manager.loginId.trim())) throw new ValidationError("지점장 아이디는 영문·숫자 2~30자");
     const err = validatePassword(input.manager.password);
     if (err) throw new ValidationError(err);
   }

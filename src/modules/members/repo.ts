@@ -17,13 +17,16 @@ import {
   seats,
   users,
   type MemberStatus,
+  seatPayments,
 } from "@/db/schema";
 import { writeAudit } from "@/lib/audit";
 import { MANAGER_ROLES, requireRole, type Ctx } from "@/lib/auth/ctx";
 import { NotFoundError, ValidationError } from "@/lib/errors";
 import { currentEnrollment, daysLeft } from "@/lib/rules/enrollment";
 import { validateCustomValues } from "@/lib/rules/custom-fields";
-import { todayKey } from "@/lib/rules/week";
+import { isRealDate } from "@/lib/rules/import-parsers";
+import { addDays, toDate, toDateKey, todayKey } from "@/lib/rules/week";
+import { cancelOpenOrders } from "@/modules/meals/repo";
 import { customFieldsFor } from "@/modules/settings/repo";
 import { memberInputSchema, type MemberInput, type MemberInputParsed } from "./schema";
 
@@ -79,7 +82,7 @@ const baseCols = {
   fieldNote: members.fieldNote,
 };
 
-export async function listMembers(ctx: Ctx, f: MemberListFilter = {}, db: Db = defaultDb): Promise<MemberRow[]> {
+export async function listMembers(ctx: Ctx, f: MemberListFilter = {}, db: Db = defaultDb, opts: { limit?: number; offset?: number; countOnly?: boolean } = {}): Promise<MemberRow[]> {
   const conds = [eq(members.branchId, ctx.branchId)];
   if (f.status) conds.push(eq(members.status, f.status));
   if (f.focusCare !== undefined) conds.push(eq(members.focusCare, f.focusCare));
@@ -88,14 +91,101 @@ export async function listMembers(ctx: Ctx, f: MemberListFilter = {}, db: Db = d
     const q = `%${f.q.trim()}%`;
     conds.push(or(ilike(members.name, q), ilike(members.school, q), sql`cast(${seats.seatNo} as text) = ${f.q.trim()}`)!);
   }
+  if (opts.countOnly) {
+    return (await db.select({ n: sql<number>`count(*)::int` }).from(members).leftJoin(seats, eq(seats.id, members.seatId)).where(and(...conds))) as unknown as MemberRow[];
+  }
   const cols = ctx.role === "assistant" ? baseCols : { ...baseCols, phone: members.phone };
-  const rows = await db
+  const query = db
     .select(cols)
     .from(members)
     .leftJoin(seats, eq(seats.id, members.seatId))
     .where(and(...conds))
-    .orderBy(sql`${seats.seatNo} asc nulls last`, asc(members.name));
+    .orderBy(sql`${seats.seatNo} asc nulls last`, asc(members.name), asc(members.id));
+  const rows = opts.limit ? await query.limit(opts.limit).offset(opts.offset ?? 0) : await query;
   return rows as MemberRow[];
+}
+
+export const MEMBER_PAGE_SIZE = 50;
+
+/** 회원 목록을 한 쪽씩. 퇴원 회원이 쌓여도 한 번에 다 읽지 않는다. total 은 조건에 맞는 전체 수 */
+export async function listMembersPage(ctx: Ctx, f: MemberListFilter = {}, page = 1, db: Db = defaultDb, pageSize = MEMBER_PAGE_SIZE): Promise<{ rows: MemberRow[]; total: number; page: number; pages: number }> {
+  const all = await listMembers(ctx, f, db, { countOnly: true });
+  const total = all.length ? Number((all[0] as unknown as { n: number }).n) : 0;
+  const pages = Math.max(1, Math.ceil(total / pageSize));
+  const p = Math.min(Math.max(1, Math.floor(page) || 1), pages);
+  const rows = await listMembers(ctx, f, db, { limit: pageSize, offset: (p - 1) * pageSize });
+  return { rows, total, page: p, pages };
+}
+
+export type MemberHit = { id: string; name: string; seatNo: number | null; status: MemberStatus; school: string | null; grade: string | null; phone?: string | null; guardianPhone?: string | null };
+
+/**
+ * 상단 검색창: 이름·학교·좌석번호, (조교가 아니면) 연락처 숫자로 회원을 찾는다. 등록 회원이 먼저 나온다.
+ * 숫자 4자리 이상은 본인·보호자 연락처에서도 찾는다 — 전화가 왔을 때 뒷번호로 찾는 일이 많다.
+ */
+export async function searchMembers(ctx: Ctx, query: string, db: Db = defaultDb, limit = 30): Promise<MemberHit[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+  const canSeePhone = ctx.role !== "assistant";
+  const digits = q.replace(/\D/g, "");
+  const conds = [ilike(members.name, like), ilike(members.school, like)];
+  if (/^\d{1,3}$/.test(q)) conds.push(eq(seats.seatNo, Number(q)));
+  if (canSeePhone && digits.length >= 4) {
+    const d = `%${digits}%`;
+    conds.push(sql`regexp_replace(coalesce(${members.phone}, ''), '\\D', '', 'g') like ${d}`);
+    conds.push(sql`exists (select 1 from ${memberGuardians} where ${memberGuardians.memberId} = ${members.id} and regexp_replace(coalesce(${memberGuardians.phone}, ''), '\\D', '', 'g') like ${d})`);
+  }
+  const rows = await db
+    .select({ id: members.id, name: members.name, seatNo: seats.seatNo, status: members.status, school: members.school, grade: members.grade, phone: members.phone })
+    .from(members)
+    .leftJoin(seats, eq(seats.id, members.seatId))
+    .where(and(eq(members.branchId, ctx.branchId), or(...conds)))
+    .orderBy(sql`case ${members.status} when 'enrolled' then 0 when 'paused' then 1 when 'prospect' then 2 else 3 end`, sql`${seats.seatNo} asc nulls last`, asc(members.name))
+    .limit(limit);
+  return rows.map((r) => (canSeePhone ? r : { ...r, phone: undefined }));
+}
+
+/**
+ * 재등록: 다음 등록기간을 하나 더 쌓는다. 회원 정보 수정 화면에서 날짜를 고치는 것과 결과는 같지만,
+ * 버튼 한 번으로 끝나고 "기간을 고친 것인지 새로 등록한 것인지" 헷갈릴 일이 없다.
+ * 기간을 주지 않으면 지난 기간 다음 날부터 같은 길이로 잡는다.
+ */
+export async function renewEnrollment(ctx: Ctx, id: string, input: { startDate?: string; endDate?: string; planType?: "regular" | "short" } = {}, db: Db = defaultDb): Promise<{ startDate: string; endDate: string }> {
+  requireRole(ctx, ...MANAGER_ROLES);
+  return db.transaction(async (tx) => {
+    const before = await findOwned(ctx, id, tx);
+    const [latest] = await tx.select().from(memberEnrollments).where(eq(memberEnrollments.memberId, id)).orderBy(desc(memberEnrollments.endDate)).limit(1);
+    if (!latest && !(input.startDate && input.endDate)) throw new ValidationError("지난 등록기간이 없어 기간을 직접 적어야 합니다");
+    const days = latest ? Math.round((toDate(latest.endDate).getTime() - toDate(latest.startDate).getTime()) / 86_400_000) : 0;
+    const startDate = input.startDate || toDateKey(addDays(latest!.endDate, 1));
+    const endDate = input.endDate || toDateKey(addDays(startDate, days));
+    if (!isRealDate(startDate) || !isRealDate(endDate)) throw new ValidationError("등록기간 날짜가 올바르지 않습니다");
+    if (endDate < startDate) throw new ValidationError("종료일은 시작일 이후여야 합니다");
+    if (latest && startDate <= latest.endDate) throw new ValidationError(`지난 등록기간(~${latest.endDate})과 겹칩니다. 기간을 고치려면 정보 수정을 쓰세요`);
+    await tx.insert(memberEnrollments).values({ memberId: id, startDate, endDate, planType: input.planType ?? (latest?.planType as "regular" | "short" | undefined) ?? "regular", note: null });
+    await writeAudit(tx, ctx, "member", id, "update", { enrollment: latest ? `${latest.startDate}~${latest.endDate}` : null }, { renewed: `${startDate}~${endDate}`, name: before.m.name });
+    return { startDate, endDate };
+  });
+}
+
+/** 대시보드의 '기간 지난 회원' 일괄 처리. 한 명이 실패해도 나머지는 처리하고 실패한 사람을 돌려준다 */
+export async function bulkSettleExpired(ctx: Ctx, ids: string[], intent: "renew" | "withdraw", db: Db = defaultDb, now: Date = new Date()): Promise<{ done: number; failed: { id: string; message: string }[] }> {
+  requireRole(ctx, ...MANAGER_ROLES);
+  let done = 0;
+  const failed: { id: string; message: string }[] = [];
+  for (const id of [...new Set(ids)].slice(0, 200)) {
+    try {
+      await db.transaction(async (tx) => {
+        if (intent === "renew") await renewEnrollment(ctx, id, {}, tx);
+        else await changeStatus(ctx, id, "withdrawn", tx, now);
+      });
+      done++;
+    } catch (e) {
+      failed.push({ id, message: e instanceof Error ? e.message : "처리 실패" });
+    }
+  }
+  return { done, failed };
 }
 
 async function findOwned(ctx: Ctx, id: string, db: Db | Tx) {
@@ -204,7 +294,7 @@ export async function createMember(ctx: Ctx, rawInput: MemberInput, db: Db = def
   });
 }
 
-export async function updateMember(ctx: Ctx, id: string, rawInput: MemberInput, db: Db = defaultDb): Promise<void> {
+export async function updateMember(ctx: Ctx, id: string, rawInput: MemberInput, db: Db = defaultDb, today: string = todayKey()): Promise<void> {
   requireRole(ctx, ...MANAGER_ROLES);
   const input = parse(rawInput);
   await db.transaction(async (tx) => {
@@ -225,8 +315,20 @@ export async function updateMember(ctx: Ctx, id: string, rawInput: MemberInput, 
     if (e) {
       const [latest] = await tx.select().from(memberEnrollments).where(eq(memberEnrollments.memberId, id)).orderBy(desc(memberEnrollments.startDate)).limit(1);
       const vals = { startDate: e.startDate, endDate: e.endDate, planType: e.planType, note: e.note ?? null };
-      if (latest) await tx.update(memberEnrollments).set(vals).where(eq(memberEnrollments.id, latest.id));
-      else await tx.insert(memberEnrollments).values({ memberId: id, ...vals });
+      if (!latest) await tx.insert(memberEnrollments).values({ memberId: id, ...vals });
+      else {
+        // 등록기간 한 건이 결제 한 건이다. 지난 기간이 끝난 뒤에 시작하는 기간은 재등록이므로 새로 쌓는다 —
+        // 같은 줄을 덮어쓰면 지난달 결제(완료)가 새 기간에 그대로 붙어, 이번 달은 받을 돈으로 잡히지 않는다.
+        // 아직 시작도 안 했고 결제 기록도 없는 기간을 통째로 옮기는 것은 오타 수정으로 본다.
+        const [payment] = await tx.select({ id: seatPayments.id }).from(seatPayments).where(eq(seatPayments.enrollmentId, latest.id)).limit(1);
+        const renewal = e.startDate > latest.endDate && (latest.startDate <= today || payment !== undefined);
+        if (renewal) await tx.insert(memberEnrollments).values({ memberId: id, ...vals });
+        else {
+          await tx.update(memberEnrollments).set(vals).where(eq(memberEnrollments.id, latest.id));
+          // 아직 받지 않은 결제 건은 고친 기간을 따라간다 (받은 건은 그때의 기간을 기록으로 남긴다)
+          await tx.update(seatPayments).set({ periodStart: e.startDate, periodEnd: e.endDate }).where(and(eq(seatPayments.enrollmentId, latest.id), eq(seatPayments.status, "pending")));
+        }
+      }
     }
     const changed: Record<string, [unknown, unknown]> = {};
     for (const k of Object.keys(cols) as (keyof typeof cols)[]) {
@@ -244,14 +346,22 @@ export async function updateMember(ctx: Ctx, id: string, rawInput: MemberInput, 
   });
 }
 
-export async function changeStatus(ctx: Ctx, id: string, status: MemberStatus, db: Db = defaultDb): Promise<void> {
+export async function changeStatus(ctx: Ctx, id: string, status: MemberStatus, db: Db = defaultDb, now: Date = new Date()): Promise<void> {
   requireRole(ctx, ...MANAGER_ROLES);
   await db.transaction(async (tx) => {
     const before = await findOwned(ctx, id, tx);
     const keepSeat = status === "enrolled" || status === "paused";
     const seatId = keepSeat ? before.m.seatId : null;
-    const withdrawnAt = status === "withdrawn" ? (before.m.withdrawnAt ?? todayKey()) : null;
+    // 휴원 중인 회원의 자리는 비어 보여서 다른 회원이 배정받을 수 있다. 등록으로 되돌릴 때 그 자리가 찼으면
+    // 유일 제약 오류(오류 화면)로 끝나지 않게 먼저 알려 준다
+    if (status === "enrolled" && seatId) {
+      const [occupant] = await tx.select({ name: members.name }).from(members).where(and(eq(members.seatId, seatId), eq(members.status, "enrolled"), ne(members.id, id))).limit(1);
+      if (occupant) throw new ValidationError(`원래 좌석(${before.seatNo ?? "-"}번)은 지금 다른 회원(${occupant.name})이 쓰고 있습니다. 좌석 배정에서 다른 좌석을 고른 뒤 등록으로 바꾸세요`);
+    }
+    const withdrawnAt = status === "withdrawn" ? (before.m.withdrawnAt ?? toDateKey(now)) : null;
     await tx.update(members).set({ status, seatId, withdrawnAt }).where(eq(members.id, id));
+    // 퇴원·상담으로 바뀌면 앞날 식사 주문도 취소한다 (마감이 지나 이미 업체에 넘어간 것은 남긴다)
+    if (!keepSeat) await cancelOpenOrders(ctx, id, now, tx);
     await writeAudit(tx, ctx, "member", id, "status", { status: before.m.status, seatId: before.m.seatId }, { status, seatId });
   });
 }

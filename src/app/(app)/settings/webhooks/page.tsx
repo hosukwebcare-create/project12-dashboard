@@ -64,7 +64,7 @@ async function WebhooksPage() {
             <ul className="divide-y text-sm">
               {events.map((e) => (
                 <li key={e.id} className="flex flex-wrap items-center gap-2 py-1.5">
-                  <span className={cn("rounded px-1.5 text-xs", e.status === "sent" ? "bg-emerald-50 text-emerald-800" : e.status === "failed" ? "bg-rose-50 text-rose-800" : "bg-amber-50 text-amber-800")}>{e.status === "sent" ? "전송" : e.status === "failed" ? "실패" : "대기"}</span>
+                  <span className={cn("rounded px-1.5 text-xs", e.status === "sent" ? "bg-emerald-50 text-emerald-800" : e.status === "failed" ? "bg-rose-50 text-rose-800" : "bg-amber-50 text-amber-800")}>{e.status === "sent" ? "전송" : e.status === "failed" ? "실패" : e.nextAttemptAt ? `다시 보낼 예정 (${e.attempts}회 실패)` : "대기"}</span>
                   <span className="text-xs text-muted-foreground">{fmtDateTime(e.sentAt ?? e.createdAt)}</span>
                   <span className="truncate">{e.text}</span>
                   {e.lastError ? <span className="text-xs text-destructive">{e.lastError}</span> : null}

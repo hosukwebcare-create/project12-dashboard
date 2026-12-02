@@ -1,13 +1,13 @@
 "use server";
 
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { revalidatePath } from "next/cache";
 import { toMessage, type ActionState } from "@/lib/action-utils";
 import { getCtx } from "@/lib/auth/ctx";
 import { createBranch, setBranchActive, updateBranchInfo } from "./repo";
 
 export async function createBranchAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const loginId = String(fd.get("managerLoginId") ?? "").trim();
     try {
@@ -28,7 +28,7 @@ export async function createBranchAction(_p: ActionState, fd: FormData): Promise
 }
 
 export async function updateBranchInfoAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await updateBranchInfo(ctx, String(fd.get("id") ?? ""), { code: String(fd.get("code") ?? ""), name: String(fd.get("name") ?? ""), ownerName: String(fd.get("ownerName") ?? "") });
@@ -41,7 +41,7 @@ export async function updateBranchInfoAction(_p: ActionState, fd: FormData): Pro
 }
 
 export async function setBranchActiveAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await setBranchActive(ctx, String(fd.get("id") ?? ""), fd.get("active") === "true");

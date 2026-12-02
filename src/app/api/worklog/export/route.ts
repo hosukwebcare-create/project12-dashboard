@@ -1,17 +1,11 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { tryGetCtx } from "@/lib/auth/ctx";
 import { ForbiddenError, ValidationError } from "@/lib/errors";
+import { csvCell } from "@/lib/rules/csv";
 import { monthDates } from "@/lib/rules/meals";
 import { formatHours } from "@/lib/rules/worklog";
 import { withRequestRls } from "@/lib/rls";
 import { monthlySummary } from "@/modules/worklog/repo";
-
-function csvCell(v: string | number | null): string {
-  // 엑셀은 =, +, -, @ 로 시작하는 칸을 수식으로 실행한다. 직원 이름 같은 글자 칸이 그렇게 시작하면 앞에 ' 를 붙인다(숫자는 그대로)
-  const raw = v === null ? "" : String(v);
-  const s = typeof v === "string" && /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
-  return /[",\n\r]/.test(s) ? `"${s.replaceAll('"', '""')}"` : s;
-}
 
 export async function GET(req: NextRequest) {
   const ctx = await tryGetCtx();
@@ -25,7 +19,7 @@ export async function GET(req: NextRequest) {
     let lines: string[];
     if (daily) {
       const dates = monthDates(month);
-      header = ["근무자", "근무형태", ...dates.map((d) => `${Number(d.slice(5, 7))}.${Number(d.slice(8))}`), "합계"];
+      header = ["근무자", "근무형태", ...dates.map((d) => `${Number(d.slice(8))}일`), "합계"];
       lines = rows.map((r) => [r.userName, r.employmentType, ...dates.map((d) => (r.byDate[d] ? formatHours(r.byDate[d].x100) : "")), formatHours(r.hoursX100 + r.overtimeX100)].map(csvCell).join(","));
     } else {
       header = ["지점", "월", "근무자", "근무형태", "근무일수", "근무시간", "초과근무", "본사확인시간", "시급", "예상급여"];

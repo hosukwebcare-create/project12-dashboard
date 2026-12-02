@@ -1,15 +1,16 @@
 "use server";
 
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { revalidatePath } from "next/cache";
 import { toMessage, type ActionState } from "@/lib/action-utils";
 import type { SlotAudience } from "@/db/schema";
 import { getCtx } from "@/lib/auth/ctx";
+import { todayKey } from "@/lib/rules/week";
 import { parseHoursToX100, parseMinutes } from "@/lib/rules/worklog";
 import { applySheetSlotPreset, clockIn, clockOut, confirmWorkLog, patchStaffProfile, patchWorkLog, saveWorkLog, unconfirmWorkLog, upsertShiftSlot, upsertStaffProfile } from "./repo";
 
 export async function saveWorkLogAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const overtime = parseHoursToX100(String(fd.get("overtime") ?? ""));
     if (overtime === null) return { error: "초과근무 시간은 0.25 같은 소수 형식으로 입력하세요" };
@@ -35,7 +36,7 @@ export async function saveWorkLogAction(_p: ActionState, fd: FormData): Promise<
  * 화면 전체를 다시 그리면 다른 줄에 적고 있던 초과근무·사유가 날아간다.
  */
 export async function setWorkLogConfirmedAction(input: { id: string; confirmed: boolean }): Promise<{ confirmedBy?: string | null; error?: string }> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       if (!input.confirmed) {
@@ -50,7 +51,7 @@ export async function setWorkLogConfirmedAction(input: { id: string; confirmed: 
 }
 
 export async function upsertShiftSlotAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const minutes = parseMinutes(String(fd.get("minutes") ?? ""));
     if (minutes === null) return { error: "인정 시간은 분 단위 정수로 입력하세요 (예: 15)" };
@@ -76,7 +77,7 @@ export async function upsertShiftSlotAction(_p: ActionState, fd: FormData): Prom
 }
 
 export async function upsertStaffProfileAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const rateRaw = String(fd.get("hourlyRate") ?? "").trim();
     const targetRaw = String(fd.get("targetHours") ?? "").trim();
@@ -105,11 +106,12 @@ export async function upsertStaffProfileAction(_p: ActionState, fd: FormData): P
  * 출근·퇴근. 시각은 서버에서 찍는다 — 브라우저 시계를 믿으면 근무 시간이 조작된다.
  * 대시보드와 근무 화면 양쪽에 같은 카드가 있어 두 경로를 모두 다시 그린다.
  */
-export async function clockInAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+export async function clockInAction(): Promise<ActionState> {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
-      await clockIn(ctx, String(fd.get("date") ?? ""));
+      // 날짜는 화면이 보낸 값이 아니라 서버의 오늘이다. 밤새 열어 둔 화면은 어제 날짜를 보내 출근이 거부된다
+      await clockIn(ctx, todayKey());
     } catch (e) {
       return { error: toMessage(e) };
     }
@@ -120,7 +122,7 @@ export async function clockInAction(_p: ActionState, fd: FormData): Promise<Acti
 }
 
 export async function clockOutAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await clockOut(ctx, String(fd.get("date") ?? ""));
@@ -135,7 +137,7 @@ export async function clockOutAction(_p: ActionState, fd: FormData): Promise<Act
 
 /** 시트 타임표 넣기. 버튼 하나짜리 폼이라 입력값은 없다 */
 export async function applySheetSlotPresetAction(): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await applySheetSlotPreset(ctx);
@@ -152,7 +154,7 @@ export async function applySheetSlotPresetAction(): Promise<ActionState> {
  * 체크를 다 풀어 기록이 지워졌으면 log 가 null 이다.
  */
 export async function patchWorkLogAction(input: { userId: string; date: string; slotKeys?: string[]; overtime?: string; overtimeReason?: string | null }): Promise<{ log?: { id: string; slotKeys: string[]; hoursX100: number; overtimeX100: number; overtimeReason: string | null; locked: boolean } | null; error?: string }> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     let overtimeX100: number | undefined;
     if (input.overtime !== undefined) {
@@ -171,8 +173,9 @@ export async function patchWorkLogAction(input: { userId: string; date: string; 
 }
 
 /** 직원 근무 정보 한 칸(근무 형태·근무 요일·시급)을 그 자리에서 고친다 */
-export async function patchStaffProfileAction(input: { userId: string; employmentType?: string; workDays?: string; hourlyRate?: string }): Promise<{ ok?: boolean; error?: string }> {
-  return withRequestRls(async () => {
+/** month: 시급을 고칠 때 그 시급이 시작되는 달('YYYY-MM'). 월 집계 화면이 보고 있는 달을 넘긴다 */
+export async function patchStaffProfileAction(input: { userId: string; employmentType?: string; workDays?: string; hourlyRate?: string; month?: string }): Promise<{ ok?: boolean; error?: string }> {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     let hourlyRate: number | null | undefined;
     if (input.hourlyRate !== undefined) {
@@ -181,11 +184,17 @@ export async function patchStaffProfileAction(input: { userId: string; employmen
       hourlyRate = raw ? Number(raw) : null;
     }
     try {
-      await patchStaffProfile(ctx, input.userId, {
-        employmentType: input.employmentType,
-        workDays: input.workDays === undefined ? undefined : input.workDays.trim() || null,
-        hourlyRate,
-      });
+      await patchStaffProfile(
+        ctx,
+        input.userId,
+        {
+          employmentType: input.employmentType,
+          workDays: input.workDays === undefined ? undefined : input.workDays.trim() || null,
+          hourlyRate,
+        },
+        undefined,
+        input.month && /^\d{4}-\d{2}$/.test(input.month) ? input.month : undefined,
+      );
     } catch (e) {
       return { error: toMessage(e) };
     }

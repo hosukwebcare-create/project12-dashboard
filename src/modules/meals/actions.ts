@@ -1,14 +1,15 @@
 "use server";
 
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { revalidatePath } from "next/cache";
 import type { MealKind } from "@/db/schema";
 import { toMessage, type ActionState } from "@/lib/action-utils";
 import { getCtx } from "@/lib/auth/ctx";
+import { parseWon } from "@/lib/rules/money";
 import { markSettlementPaid, setOrder, updateMealSettings } from "./repo";
 
 export async function toggleOrderAction(input: { memberId: string; date: string; meal: MealKind; ordered: boolean; overrideReason?: string }): Promise<{ ok?: boolean; error?: string }> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await setOrder(ctx, input);
@@ -21,7 +22,7 @@ export async function toggleOrderAction(input: { memberId: string; date: string;
 }
 
 export async function updateMealSettingsAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await updateMealSettings(ctx, {
@@ -46,7 +47,7 @@ export async function updateMealSettingsAction(_p: ActionState, fd: FormData): P
 }
 
 export async function markPaidAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const paidAmountRaw = String(fd.get("paidAmount") ?? "").trim();
     try {
@@ -54,7 +55,7 @@ export async function markPaidAction(_p: ActionState, fd: FormData): Promise<Act
         memberId: String(fd.get("memberId") ?? ""),
         yearMonth: String(fd.get("yearMonth") ?? ""),
         paidAt: String(fd.get("paidAt") ?? "") || null,
-        paidAmount: paidAmountRaw ? Number(paidAmountRaw) : null,
+        paidAmount: parseWon(paidAmountRaw),
         note: String(fd.get("note") ?? "").trim() || null,
       });
     } catch (e) {

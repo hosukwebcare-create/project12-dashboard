@@ -11,15 +11,15 @@ import { chromium } from "@playwright/test";
 const base = process.argv.includes("--base") ? process.argv[process.argv.indexOf("--base") + 1] : "http://localhost:3210";
 
 const ROUTES = [
-  "/", "/members", "/members/new", "/members/import",
+  "/", "/hq", "/members", "/members/new", "/members/import",
   "/counsel/weekly", "/counsel/schedule", "/counsel/focus", "/counsel/entry",
   "/mock-exams", "/rounding",
   "/meals", "/meals/daily", "/meals/settlement", "/meals/settings",
   "/worklog", "/worklog/daily", "/worklog/monthly", "/worklog/settings",
-  "/payments", "/handover", "/issues", "/alimtalk", "/notifications",
+  "/payments", "/reports", "/search", "/handover", "/issues", "/alimtalk", "/notifications",
   "/settings/branch", "/settings/branches", "/settings/users", "/settings/seats",
   "/settings/fees", "/settings/penalty-rules", "/settings/board-items",
-  "/settings/custom-fields", "/settings/alimtalk-templates", "/settings/webhooks", "/settings/audit", "/settings/security",
+  "/settings/custom-fields", "/settings/alimtalk-templates", "/settings/webhooks", "/settings/audit", "/settings/security", "/settings/errors",
   "/account",
 ];
 const USERS = [
@@ -62,11 +62,14 @@ async function main() {
         emptyButtons: [...document.querySelectorAll("button")].filter((b) => !b.textContent.trim() && !b.getAttribute("aria-label") && !b.querySelector("svg")).length,
       }));
       const denied = /권한이 없습니다|접근할 수 없습니다/.test(body.text);
-      const crashed = status >= 500 || /Application error|Internal Server Error|Unhandled/.test(body.text);
+      // 앱의 오류 화면(error.tsx)은 응답 코드가 200 이어도 뜰 수 있으므로 문구로도 잡는다
+      const crashed = status >= 500 || /Application error|Internal Server Error|Unhandled|문제가 발생했습니다/.test(body.text);
+      const garbage = body.text.match(/NaN|Invalid Date|undefined/)?.[0];
       const notFound = status === 404 || /This page could not be found/.test(body.text);
       const flags = [];
       if (crashed) flags.push(`서버오류 ${status}`);
       if (notFound) flags.push("404");
+      if (garbage) flags.push(`화면에 ${garbage} 가 보임`);
       if (consoleErrors.length) flags.push(`콘솔오류 ${consoleErrors.length}: ${consoleErrors[0]}`);
       if (body.deadLinks.length) flags.push(`빈 링크 ${body.deadLinks.length}: ${body.deadLinks.slice(0, 3).join("/")}`);
       if (body.emptyButtons) flags.push(`이름 없는 버튼 ${body.emptyButtons}`);

@@ -1,12 +1,12 @@
-import { and, asc, eq, gte, inArray, lte, ne } from "drizzle-orm";
+import { and, asc, desc, eq, gte, inArray, isNotNull, isNull, lte, ne, sql } from "drizzle-orm";
 import { db as defaultDb, type Db } from "@/db/client";
-import { memberships, shiftSlots, staffProfiles, users, workLogs, type SlotAudience, type StaffGroup } from "@/db/schema";
+import { memberships, shiftSlots, staffProfiles, staffRateHistory, users, workLogs, type SlotAudience, type StaffGroup } from "@/db/schema";
 import { writeAudit } from "@/lib/audit";
 import { MANAGER_ROLES, requireRole, type Ctx } from "@/lib/auth/ctx";
 import { ForbiddenError, NotFoundError, ValidationError } from "@/lib/errors";
 import { monthDates } from "@/lib/rules/meals";
-import { addDays, toDate, toDateKey, weekStart } from "@/lib/rules/week";
-import { computeHoursX100, DEFAULT_TARGET_HOURS_X100, elapsedToHoursX100, EMPLOYMENT_TYPES, isEmptyWorkLog, isWorkedDay, LEGACY_SLOT_FIX, minutesToHoursX100, SHEET_SLOT_PRESET, SLOT_AUDIENCES, slotsForAudience, staffGroupOf } from "@/lib/rules/worklog";
+import { addDays, toDate, toDateKey, todayKey, weekStart } from "@/lib/rules/week";
+import { computeHoursX100, DEFAULT_TARGET_HOURS_X100, elapsedToHoursX100, EMPLOYMENT_TYPES, isEmptyWorkLog, isWorkedDay, LEGACY_SLOT_FIX, minutesToHoursX100, SHEET_SLOT_PRESET, SLOT_AUDIENCES, slotsForAudience, STALE_CLOCK_HOURS, staffGroupOf } from "@/lib/rules/worklog";
 
 export type ShiftSlot = typeof shiftSlots.$inferSelect;
 export type ShiftSlotInput = { id?: string; key: string; label: string; startTime: string; endTime: string; minutes: number; weekend: boolean; audience?: SlotAudience | null; sort: number; active: boolean };
@@ -38,6 +38,15 @@ export async function upsertShiftSlot(ctx: Ctx, input: ShiftSlotInput, db: Db = 
   if (input.id) {
     const [existing] = await db.select().from(shiftSlots).where(and(eq(shiftSlots.id, input.id), eq(shiftSlots.branchId, ctx.branchId))).limit(1);
     if (!existing) throw new NotFoundError("타임을 찾을 수 없습니다");
+    if (existing.key !== key) {
+      // 근무 기록은 타임을 키로 가리킨다. 키를 바꾸면 그 기록들이 '없는 타임'이 되어 고칠 수도 없고, 다시 저장하면 시간이 빠진다
+      const [used] = await db
+        .select({ id: workLogs.id })
+        .from(workLogs)
+        .where(and(eq(workLogs.branchId, ctx.branchId), sql`${workLogs.slotKeys} @> ${JSON.stringify([existing.key])}::jsonb`))
+        .limit(1);
+      if (used) throw new ValidationError("이 타임으로 적은 근무 기록이 있어 키를 바꿀 수 없습니다. 이름·시간만 바꾸거나, 이 타임을 쉬게 두고 새 타임을 만드세요");
+    }
     await db.update(shiftSlots).set(vals).where(eq(shiftSlots.id, input.id));
     return input.id;
   }
@@ -95,7 +104,33 @@ export async function applySheetSlotPreset(ctx: Ctx, db: Db = defaultDb): Promis
 
 export type StaffProfileInput = { userId: string; employmentType: string; hourlyRate: number | null; workDays: string | null; direct: boolean; targetHoursX100?: number | null; weeklyTargetHoursX100?: number | null };
 
-export async function upsertStaffProfile(ctx: Ctx, input: StaffProfileInput, db: Db = defaultDb): Promise<void> {
+/** 'YYYY-MM' 또는 날짜 → 그 달 1일. 시급은 달 단위로 바뀐다 */
+function monthStartOf(v: string): string {
+  return `${v.slice(0, 7)}-01`;
+}
+
+/**
+ * 시급 이력에서 날짜별 시급을 찾는 함수를 만든다. 그날 이전에 시작한 가장 늦은 시급을 쓰고,
+ * 이력이 시작되기 전의 날짜에는 가장 이른 시급을 쓴다(이력을 남기기 전부터 일한 사람).
+ */
+function rateFinder(history: { userId: string; effectiveFrom: string; hourlyRate: number | null }[]) {
+  const byUser = new Map<string, { from: string; rate: number | null }[]>();
+  for (const h of history) byUser.set(h.userId, [...(byUser.get(h.userId) ?? []), { from: h.effectiveFrom, rate: h.hourlyRate }]);
+  for (const list of byUser.values()) list.sort((a, b) => (a.from < b.from ? -1 : 1));
+  return (userId: string, date: string): number | null => {
+    const list = byUser.get(userId);
+    if (!list?.length) return null;
+    let hit = list[0];
+    for (const h of list) if (h.from <= date) hit = h;
+    return hit.rate;
+  };
+}
+
+/**
+ * rateFrom: 시급을 바꿀 때 그 시급이 시작되는 달('YYYY-MM' 또는 날짜). 주지 않으면 이번 달부터다.
+ * 그 달 1일부터 적용되고, 그 전의 근무는 예전 시급으로 남는다 — 시급을 올려도 지난 달 급여 자료가 바뀌지 않는다.
+ */
+export async function upsertStaffProfile(ctx: Ctx, input: StaffProfileInput, db: Db = defaultDb, rateFrom: string = todayKey()): Promise<void> {
   requireRole(ctx, ...MANAGER_ROLES);
   const [ms] = await db.select().from(memberships).where(and(eq(memberships.userId, input.userId), eq(memberships.branchId, ctx.branchId))).limit(1);
   if (!ms) throw new NotFoundError("이 지점 소속 사용자가 아닙니다");
@@ -108,20 +143,37 @@ export async function upsertStaffProfile(ctx: Ctx, input: StaffProfileInput, db:
   if (input.targetHoursX100 !== null && input.targetHoursX100 !== undefined && (input.targetHoursX100 < 0 || input.targetHoursX100 > 2400)) throw new ValidationError("하루 근무 예정 시간은 0~24시간");
   if (input.weeklyTargetHoursX100 !== null && input.weeklyTargetHoursX100 !== undefined && (input.weeklyTargetHoursX100 < 0 || input.weeklyTargetHoursX100 > 16800)) throw new ValidationError("주 소정근로시간은 0~168시간");
   const vals = { branchId: ctx.branchId, employmentType: input.employmentType, hourlyRate: input.hourlyRate, workDays: input.workDays, direct: input.direct, targetHoursX100: input.targetHoursX100 ?? null, weeklyTargetHoursX100: input.weeklyTargetHoursX100 ?? null };
-  // 지점장은 자기 시급과 다른 지점장의 시급을 정할 수 없다(자기 급여를 스스로 올리는 일이 없게). 본사가 정한다
-  if (ctx.role === "branch_manager" && (input.userId === ctx.userId || ms.role === "branch_manager")) {
-    const [cur] = await db.select({ hourlyRate: staffProfiles.hourlyRate }).from(staffProfiles).where(eq(staffProfiles.userId, input.userId)).limit(1);
-    if ((cur?.hourlyRate ?? null) !== (input.hourlyRate ?? null)) throw new ForbiddenError("지점장 본인과 다른 지점장의 시급은 본사에서 정합니다");
-  }
   await db.transaction(async (tx) => {
     const [before] = await tx.select().from(staffProfiles).where(eq(staffProfiles.userId, input.userId)).limit(1);
+    const history = await tx.select({ userId: staffRateHistory.userId, effectiveFrom: staffRateHistory.effectiveFrom, hourlyRate: staffRateHistory.hourlyRate }).from(staffRateHistory).where(and(eq(staffRateHistory.branchId, ctx.branchId), eq(staffRateHistory.userId, input.userId)));
+    // 처음 정하는 시급은 '처음부터' 그 값이다(그 전 근무가 시급 없음으로 계산되지 않게). 그 뒤의 변경은 그 달 1일부터다
+    const first = history.length === 0 && (before?.hourlyRate ?? null) === null;
+    const from = first ? "2000-01-01" : monthStartOf(rateFrom);
+    // 바뀌었는지는 '그 달에 적용되던 시급'과 견준다. 지난 달 화면에서 고칠 때 지금 시급과 견주면 같은 값이라며 저장을 건너뛴다
+    const effective = history.length ? rateFinder(history)(input.userId, from) : (before?.hourlyRate ?? null);
+    const rateChanged = effective !== (input.hourlyRate ?? null);
+    // 지점장은 자기 시급과 다른 지점장의 시급을 정할 수 없다(자기 급여를 스스로 올리는 일이 없게). 본사가 정한다
+    if (rateChanged && ctx.role === "branch_manager" && (input.userId === ctx.userId || ms.role === "branch_manager")) throw new ForbiddenError("지점장 본인과 다른 지점장의 시급은 본사에서 정합니다");
+    if (!rateChanged) vals.hourlyRate = before?.hourlyRate ?? input.hourlyRate;
+    if (rateChanged) {
+      // 이력이 아직 없는 사람(이 기능 전부터 있던 직원)은 지금까지의 시급을 '처음부터'로 먼저 남긴다
+      const any = history.length > 0;
+      if (!any && before && before.hourlyRate !== null) await tx.insert(staffRateHistory).values({ branchId: ctx.branchId, userId: input.userId, effectiveFrom: "2000-01-01", hourlyRate: before.hourlyRate, createdBy: ctx.userId });
+      await tx
+        .insert(staffRateHistory)
+        .values({ branchId: ctx.branchId, userId: input.userId, effectiveFrom: from, hourlyRate: input.hourlyRate, createdBy: ctx.userId })
+        .onConflictDoUpdate({ target: [staffRateHistory.branchId, staffRateHistory.userId, staffRateHistory.effectiveFrom], set: { hourlyRate: input.hourlyRate, createdBy: ctx.userId } });
+      // 직원 정보의 시급은 '가장 최근 시급'이다. 지난 달의 시급을 고친 것이면 그 뒤에 정한 시급이 그대로 최신이다
+      const [latest] = await tx.select({ rate: staffRateHistory.hourlyRate }).from(staffRateHistory).where(and(eq(staffRateHistory.branchId, ctx.branchId), eq(staffRateHistory.userId, input.userId))).orderBy(desc(staffRateHistory.effectiveFrom)).limit(1);
+      vals.hourlyRate = latest?.rate ?? null;
+    }
     await tx
       .insert(staffProfiles)
       .values({ userId: input.userId, ...vals })
       .onConflictDoUpdate({ target: staffProfiles.userId, set: vals });
     // 시급·근무 형태는 급여에 닿는다. 바뀐 칸만 이전 값과 함께 남긴다
     const fields = ["employmentType", "hourlyRate", "workDays", "direct", "targetHoursX100", "weeklyTargetHoursX100"] as const;
-    const changed = fields.filter((f) => (before?.[f] ?? null) !== (vals[f] ?? null));
+    const changed = fields.filter((f) => (f === "hourlyRate" ? rateChanged : (before?.[f] ?? null) !== (vals[f] ?? null)));
     if (changed.length) {
       await writeAudit(
         tx,
@@ -130,7 +182,7 @@ export async function upsertStaffProfile(ctx: Ctx, input: StaffProfileInput, db:
         input.userId,
         before ? "update" : "create",
         before ? Object.fromEntries(changed.map((f) => [f, before[f]])) : null,
-        Object.fromEntries(changed.map((f) => [f, vals[f]])),
+        { ...Object.fromEntries(changed.map((f) => [f, f === "hourlyRate" ? input.hourlyRate : vals[f]])), ...(rateChanged ? { rateFrom: from } : {}) },
       );
     }
   });
@@ -140,7 +192,7 @@ export async function upsertStaffProfile(ctx: Ctx, input: StaffProfileInput, db:
  * 직원 근무 정보 한두 칸만 고친다. 일별 현황 표(근무 형태·근무 요일)와 월 집계(시급)에서
  * 설정 화면으로 가지 않고 그 자리에서 고치려는 것 — 나머지 칸은 저장된 값을 그대로 둔다.
  */
-export async function patchStaffProfile(ctx: Ctx, userId: string, patch: Partial<Omit<StaffProfileInput, "userId">>, db: Db = defaultDb): Promise<void> {
+export async function patchStaffProfile(ctx: Ctx, userId: string, patch: Partial<Omit<StaffProfileInput, "userId">>, db: Db = defaultDb, rateFrom?: string): Promise<void> {
   requireRole(ctx, ...MANAGER_ROLES);
   const cur = (await listStaff(ctx, db)).find((s) => s.userId === userId);
   if (!cur) throw new NotFoundError("이 지점 소속 사용자가 아닙니다");
@@ -156,6 +208,7 @@ export async function patchStaffProfile(ctx: Ctx, userId: string, patch: Partial
       weeklyTargetHoursX100: patch.weeklyTargetHoursX100 !== undefined ? patch.weeklyTargetHoursX100 : cur.weeklyTargetHoursX100,
     },
     db,
+    rateFrom,
   );
 }
 
@@ -199,9 +252,17 @@ export async function saveWorkLog(ctx: Ctx, input: WorkLogInput, db: Db = defaul
     // 지난 날짜에는 지금은 쓰지 않는 타임이 체크돼 있을 수 있다. 그 시간도 계속 인정한다
     const slots = await listShiftSlots(ctx, db, true);
     const slotKeys = await allowedSlotKeys(ctx, userId, input.date, input.slotKeys, slots, existing?.slotKeys ?? [], db);
-    // 출근·퇴근을 모두 누른 날은 시계가 잰 시간이 사실이다. 타임 체크를 고쳐도 시간을 되돌리지 않는다.
-    const clocked = existing?.clockInAt && existing?.clockOutAt;
-    const hoursX100 = clocked ? existing.hoursX100 : computeHoursX100(slots.map((s) => ({ key: s.key, hoursX100: s.hours, minutes: s.minutes, weekend: s.weekend })), slotKeys);
+    // 급여의 기준은 타임이다(시트의 규칙: 주간조교가 평일 타임을 다 체크하면 2.5시간). 출퇴근 시각은 출근 증빙으로 남는다.
+    //  - 타임을 체크한 날은 타임 시간. 출퇴근 버튼을 눌렀어도 그 사이 시간(예: 9시간)이 타임 시간을 덮지 않는다.
+    //  - 타임을 하나도 체크하지 않은 날만 출퇴근으로 잰 시간을 쓴다.
+    //  - 체크가 그대로면(메모·초과근무만 고침) 저장된 시간을 둔다. 다시 계산하면 그 뒤에 바뀐 타임 설정이 지난 근무에 소급된다.
+    const sameSlots = existing !== undefined && existing.slotKeys.length === slotKeys.length && existing.slotKeys.every((k) => slotKeys.includes(k));
+    const hoursX100 =
+      existing !== undefined && sameSlots
+        ? existing.hoursX100
+        : slotKeys.length === 0 && existing?.clockInAt && existing.clockOutAt
+          ? elapsedToHoursX100(existing.clockInAt.getTime(), existing.clockOutAt.getTime()) // 타임을 다 풀면 출퇴근으로 잰 시간으로 돌아간다
+          : computeHoursX100(slots.map((s) => ({ key: s.key, hoursX100: s.hours, minutes: s.minutes, weekend: s.weekend })), slotKeys);
     const vals = { slotKeys, hoursX100, overtimeX100: input.overtimeX100, overtimeReason: input.overtimeX100 > 0 ? reason : null, note: input.note?.trim() || null };
     const [row] = await tx
       .insert(workLogs)
@@ -327,9 +388,21 @@ export type WorkClockState = {
  * 지점에 소속되지 않은 사람(본사 관리자)은 출퇴근을 찍지 않으므로 null 을 준다.
  * 화면마다 조건을 따로 쓰면 한 곳을 빠뜨린다 — 실제로 근무 화면이 그랬다.
  */
-export async function myWorkClock(ctx: Ctx, date: string, db: Db = defaultDb): Promise<WorkClockState | null> {
+export async function myWorkClock(ctx: Ctx, date: string, db: Db = defaultDb, now: Date = new Date()): Promise<WorkClockState | null> {
   const [ms] = await db.select({ role: memberships.role }).from(memberships).where(and(eq(memberships.userId, ctx.userId), eq(memberships.branchId, ctx.branchId))).limit(1);
   if (!ms) return null;
+  // 자정을 넘겨 일하는 사람: 오늘 출근 기록이 없고 어제 열어 둔 출근이 아직 근무 시간 안이면 그 근무를 이어서 보여 준다.
+  // 그러지 않으면 자정 뒤에 화면을 다시 연 사람은 '출근 전'만 보여 퇴근을 누를 수 없다.
+  const prev = toDateKey(addDays(date, -1));
+  const [open] = await db
+    .select({ clockInAt: workLogs.clockInAt })
+    .from(workLogs)
+    .where(and(eq(workLogs.branchId, ctx.branchId), eq(workLogs.userId, ctx.userId), eq(workLogs.date, prev), isNotNull(workLogs.clockInAt), isNull(workLogs.clockOutAt), isNull(workLogs.hqConfirmedAt)))
+    .limit(1);
+  if (open?.clockInAt && now.getTime() - open.clockInAt.getTime() <= STALE_CLOCK_HOURS * 3_600_000) {
+    const [todayRow] = await db.select({ clockInAt: workLogs.clockInAt }).from(workLogs).where(and(eq(workLogs.branchId, ctx.branchId), eq(workLogs.userId, ctx.userId), eq(workLogs.date, date))).limit(1);
+    if (!todayRow?.clockInAt) date = prev;
+  }
   const from = toDateKey(weekStart(date));
   const to = toDateKey(addDays(from, 6));
   const [weekRows, profileRows] = await Promise.all([
@@ -343,7 +416,9 @@ export async function myWorkClock(ctx: Ctx, date: string, db: Db = defaultDb): P
   const row = weekRows.find((r) => r.date === date);
   const target = profile?.target ?? DEFAULT_TARGET_HOURS_X100;
   // 오늘 근무 중인 시간은 아직 기록에 없다. 화면에서 흐르는 시간을 더해 보여 준다.
-  const workedX100 = weekRows.reduce((a, r) => a + r.hoursX100, 0);
+  // 지금 근무 중인 날은 화면이 흐르는 시간을 더하므로, 그날 타임 체크로 잡힌 시간까지 더하면 두 번 센다
+  const running = Boolean(row?.clockInAt && !row.clockOutAt);
+  const workedX100 = weekRows.reduce((a, r) => a + (running && r.date === date ? 0 : r.hoursX100), 0);
   return {
     date,
     userName: ctx.userName,
@@ -353,7 +428,7 @@ export async function myWorkClock(ctx: Ctx, date: string, db: Db = defaultDb): P
     hoursX100: row?.hoursX100 ?? 0,
     targetHoursX100: target,
     locked: Boolean(row?.hqConfirmedAt),
-    nowIso: new Date().toISOString(),
+    nowIso: now.toISOString(),
     week: {
       startDate: from,
       endDate: to,
@@ -390,7 +465,7 @@ export async function clockIn(ctx: Ctx, date: string, now = new Date(), db: Db =
   });
 }
 
-/** 퇴근. 출근 시각부터 지금까지를 인정 시간으로 적는다 */
+/** 퇴근 시각을 찍는다. 그날 체크한 타임이 없으면 출근부터 지금까지를 인정 시간으로 적는다 */
 export async function clockOut(ctx: Ctx, date: string, now = new Date(), db: Db = defaultDb): Promise<number> {
   await assertBranchMember(ctx, ctx.userId, db);
   return db.transaction(async (tx) => {
@@ -398,7 +473,12 @@ export async function clockOut(ctx: Ctx, date: string, now = new Date(), db: Db 
     if (!existing?.clockInAt) throw new ValidationError("출근을 먼저 눌러야 합니다");
     if (existing.hqConfirmedAt) throw new ValidationError("본사 확인이 완료된 근무는 고칠 수 없습니다");
     if (existing.clockOutAt) return existing.hoursX100; // 이미 퇴근
-    const hoursX100 = elapsedToHoursX100(existing.clockInAt.getTime(), now.getTime());
+    // 퇴근을 잊은 채 다음 날 누르면 그 사이가 통째로 근무시간이 된다. 화면도 이 시간을 넘으면 경고한다
+    if (now.getTime() - existing.clockInAt.getTime() > STALE_CLOCK_HOURS * 3_600_000) {
+      throw new ValidationError(`출근한 지 ${STALE_CLOCK_HOURS}시간이 넘어 퇴근을 기록할 수 없습니다. 퇴근을 누르지 않은 날은 지점장에게 근무 타임을 체크해 달라고 요청하세요`);
+    }
+    // 타임을 체크한 날은 타임 시간이 급여 기준이라 건드리지 않는다. 체크한 타임이 없을 때만 잰 시간을 인정 시간으로 적는다
+    const hoursX100 = existing.slotKeys.length > 0 ? existing.hoursX100 : elapsedToHoursX100(existing.clockInAt.getTime(), now.getTime());
     await tx.update(workLogs).set({ clockOutAt: now, hoursX100, updatedAt: now }).where(eq(workLogs.id, existing.id));
     return hoursX100;
   });
@@ -468,8 +548,11 @@ export type MonthlyRow = {
   hoursX100: number;
   overtimeX100: number;
   confirmedX100: number;
+  /** 이 달 말 기준 시급 */
   hourlyRate: number | null;
   estimatedPay: number | null;
+  /** 이 달 안에서 시급이 바뀌었다(날짜마다 그날의 시급으로 계산됨) */
+  mixedRate: boolean;
   /**
    * 날짜별 총 근무시간(근무시간 + 초과) ×100. 시트의 '근무통계_N월' 탭(근무자 × 날짜, 각 칸은 그날 탭의 총 근무시간)과 같다.
    * 일하지 않은 날(메모만 있는 날)은 없다.
@@ -488,9 +571,20 @@ export async function monthlySummary(ctx: Ctx, yearMonth: string, db: Db = defau
     .leftJoin(staffProfiles, eq(staffProfiles.userId, workLogs.userId))
     .leftJoin(memberships, and(eq(memberships.userId, workLogs.userId), eq(memberships.branchId, workLogs.branchId)))
     .where(and(eq(workLogs.branchId, ctx.branchId), gte(workLogs.date, dates[0]), lte(workLogs.date, dates[dates.length - 1])));
+  const history = await db.select({ userId: staffRateHistory.userId, effectiveFrom: staffRateHistory.effectiveFrom, hourlyRate: staffRateHistory.hourlyRate }).from(staffRateHistory).where(eq(staffRateHistory.branchId, ctx.branchId));
+  // 이력이 없는 사람(예전 자료)은 직원 정보의 시급을 그대로 쓴다
+  const rateOn = rateFinder(history);
+  const hasHistory = new Set(history.map((h) => h.userId));
+  const monthEnd = dates[dates.length - 1];
+  /** 사람별 (시간×시급) 합. 달 중간에 시급이 바뀌어도 날짜마다 그날의 시급으로 센다 */
+  const payX100 = new Map<string, number>();
+  const ratesSeen = new Map<string, Set<number | null>>();
   const map = new Map<string, MonthlyRow>();
   for (const r of rows) {
-    const cur = map.get(r.w.userId) ?? { userId: r.w.userId, userName: r.userName, employmentType: r.employmentType ?? "-", group: staffGroupOf(r.role ?? "", r.employmentType), days: 0, hoursX100: 0, overtimeX100: 0, confirmedX100: 0, hourlyRate: r.hourlyRate, estimatedPay: null, byDate: {} };
+    const rate = hasHistory.has(r.w.userId) ? rateOn(r.w.userId, r.w.date) : r.hourlyRate;
+    if (r.w.hoursX100 + r.w.overtimeX100 > 0) ratesSeen.set(r.w.userId, (ratesSeen.get(r.w.userId) ?? new Set()).add(rate));
+    if (rate !== null) payX100.set(r.w.userId, (payX100.get(r.w.userId) ?? 0) + (r.w.hoursX100 + r.w.overtimeX100) * rate);
+    const cur = map.get(r.w.userId) ?? { userId: r.w.userId, userName: r.userName, employmentType: r.employmentType ?? "-", group: staffGroupOf(r.role ?? "", r.employmentType), days: 0, hoursX100: 0, overtimeX100: 0, confirmedX100: 0, hourlyRate: hasHistory.has(r.w.userId) ? rateOn(r.w.userId, monthEnd) : r.hourlyRate, estimatedPay: null, mixedRate: false, byDate: {} };
     // 메모만 있거나 비어 있는 날은 근무일로 세지 않는다
     if (isWorkedDay(r.w)) {
       cur.days += 1;
@@ -502,7 +596,7 @@ export async function monthlySummary(ctx: Ctx, yearMonth: string, db: Db = defau
     map.set(r.w.userId, cur);
   }
   return [...map.values()]
-    .map((r) => ({ ...r, estimatedPay: r.hourlyRate === null ? null : Math.round(((r.hoursX100 + r.overtimeX100) / 100) * r.hourlyRate) }))
+    .map((r) => ({ ...r, estimatedPay: payX100.has(r.userId) ? Math.round(payX100.get(r.userId)! / 100) : r.hourlyRate === null ? null : 0, mixedRate: (ratesSeen.get(r.userId)?.size ?? 0) > 1 }))
     .sort((a, b) => a.userName.localeCompare(b.userName, "ko"));
 }
 

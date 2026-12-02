@@ -58,12 +58,18 @@ export function buildAttention(i: AttentionInput): AttentionItem[] {
     out.push({ key: "issues", level: "info", title: `미해결 이슈 ${i.openIssues.length}건`, href: "/issues", target: "이슈함" });
   }
 
-  const soon = i.expiring.filter((e) => e.daysLeft <= 3);
+  // 기간이 이미 지난 회원(daysLeft < 0)은 재등록이나 퇴원 처리가 밀린 것이라 따로, 가장 먼저 알린다
+  const expired = i.expiring.filter((e) => e.daysLeft < 0);
+  const upcoming = i.expiring.filter((e) => e.daysLeft >= 0);
+  const soon = upcoming.filter((e) => e.daysLeft <= 3);
   const names = (list: typeof i.expiring) => list.slice(0, 3).map((e) => (e.seatNo ? `${e.seatNo}번 ${e.name}` : e.name)).join(", ") + (list.length > 3 ? ` 외 ${list.length - 3}명` : "");
+  if (expired.length > 0) {
+    out.push({ key: "expired", level: "urgent", title: `등록 기간이 지난 회원 ${expired.length}명`, detail: `${names(expired)} · 재등록 또는 퇴원 처리가 필요합니다`, href: "/members?status=enrolled", target: "회원" });
+  }
   if (soon.length > 0) {
-    out.push({ key: "expiring-soon", level: "urgent", title: `등록 만료 ${soon.length}명 · 3일 안`, detail: names(soon), href: "/members?tab=enrolled", target: "회원" });
-  } else if (i.expiring.length > 0) {
-    out.push({ key: "expiring", level: "warning", title: `등록 만료 임박 ${i.expiring.length}명 · 7일 안`, detail: names(i.expiring), href: "/members?tab=enrolled", target: "회원" });
+    out.push({ key: "expiring-soon", level: "urgent", title: `등록 만료 ${soon.length}명 · 3일 안`, detail: names(soon), href: "/members?status=enrolled", target: "회원" });
+  } else if (upcoming.length > 0) {
+    out.push({ key: "expiring", level: "warning", title: `등록 만료 임박 ${upcoming.length}명 · 7일 안`, detail: names(upcoming), href: "/members?status=enrolled", target: "회원" });
   }
 
   if (i.missingWeekly > 0) {

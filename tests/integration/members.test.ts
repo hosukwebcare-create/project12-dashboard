@@ -10,11 +10,16 @@ import {
   listMembers,
   listSeatsWithOccupant,
   updateMember,
+  bulkSettleExpired,
+  listMembersPage,
+  renewEnrollment,
+  searchMembers,
 } from "@/modules/members/repo";
 import { eq } from "drizzle-orm";
 import { buildCtx } from "@/lib/auth/ctx";
 import { seedTwoBranches } from "./helpers";
 import { resetDb } from "./setup";
+import { paymentTargets, saveSeatPayment } from "@/modules/payments/repo";
 
 const baseInput = {
   name: "홍길동",
@@ -90,6 +95,99 @@ describe("회원 저장소 · 상태와 좌석", () => {
     expect(logs.find((l) => l.action === "status")?.after).toMatchObject({ status: "withdrawn" });
     // 좌석이 비었으니 다른 회원이 앉을 수 있다
     await expect(createMember(t.mgrCtx1, { ...baseInput, name: "다음회원", seatId: t.seats1[0].id })).resolves.toBeDefined();
+  });
+
+  it("재등록(다음 기간)을 저장하면 등록기간이 새로 쌓이고, 지난 기간과 그 결제 기록은 그대로 남는다", async () => {
+    const t = await seedTwoBranches();
+    const id = await createMember(t.mgrCtx1, { ...baseInput, seatId: t.seats1[0].id }); // 2026-09-01 ~ 2026-09-30
+    const first = (await getMember(t.mgrCtx1, id)).enrollments[0];
+    await saveSeatPayment(t.mgrCtx1, { enrollmentId: first.id, memberId: id, periodStart: "2026-09-01", periodEnd: "2026-09-30", baseAmount: 510000, discount: 0, paidAt: "2026-09-01", status: "pending" });
+
+    // 다음 달 기간으로 고쳐 저장 = 재등록
+    await updateMember(t.mgrCtx1, id, { ...baseInput, enrollment: { startDate: "2026-10-01", endDate: "2026-10-30", planType: "regular" } });
+    const d = await getMember(t.mgrCtx1, id);
+    expect(d.enrollments.map((e) => [e.startDate, e.endDate])).toEqual([
+      ["2026-10-01", "2026-10-30"],
+      ["2026-09-01", "2026-09-30"],
+    ]);
+    const rows = await paymentTargets(t.mgrCtx1, { today: "2026-10-02" });
+    expect(rows.map((r) => [r.periodStart, r.status])).toEqual([
+      ["2026-09-01", "paid"],
+      ["2026-10-01", "pending"], // 새 기간은 아직 안 받은 돈으로 잡힌다
+    ]);
+  });
+
+  it("같은 기간 안에서 날짜를 고치면(오타 수정·연장) 그 등록기간을 고친다. 미납으로 저장해 둔 결제의 기간도 따라간다", async () => {
+    const t = await seedTwoBranches();
+    const id = await createMember(t.mgrCtx1, { ...baseInput, seatId: t.seats1[0].id });
+    const first = (await getMember(t.mgrCtx1, id)).enrollments[0];
+    await saveSeatPayment(t.mgrCtx1, { enrollmentId: first.id, memberId: id, periodStart: "2026-09-01", periodEnd: "2026-09-30", baseAmount: 510000, discount: 0, status: "pending" });
+    await updateMember(t.mgrCtx1, id, { ...baseInput, enrollment: { startDate: "2026-09-03", endDate: "2026-10-02", planType: "regular" } });
+    const d = await getMember(t.mgrCtx1, id);
+    expect(d.enrollments.map((e) => [e.startDate, e.endDate])).toEqual([["2026-09-03", "2026-10-02"]]);
+    const rows = await paymentTargets(t.mgrCtx1, { today: "2026-09-10" });
+    expect(rows.map((r) => [r.periodStart, r.periodEnd, r.status])).toEqual([["2026-09-03", "2026-10-02", "pending"]]);
+  });
+
+  it("휴원 중 자리를 다른 회원이 쓰게 됐으면, 등록으로 되돌릴 때 오류 화면 대신 좌석을 먼저 정하라고 안내한다", async () => {
+    const t = await seedTwoBranches();
+    const a = await createMember(t.mgrCtx1, { ...baseInput, seatId: t.seats1[0].id });
+    await changeStatus(t.mgrCtx1, a, "paused");
+    await createMember(t.mgrCtx1, { ...baseInput, name: "새회원", seatId: t.seats1[0].id }); // 비어 보이는 자리에 배정
+    await expect(changeStatus(t.mgrCtx1, a, "enrolled")).rejects.toThrow(/좌석.*다른 회원/);
+    // 다른 자리로 옮긴 뒤에는 된다
+    await assignSeat(t.mgrCtx1, a, t.seats1[1].id);
+    await changeStatus(t.mgrCtx1, a, "enrolled");
+    expect((await getMember(t.mgrCtx1, a)).seatNo).toBe(2);
+  });
+
+  it("상단 검색: 이름·학교·좌석·연락처 뒷자리로 찾고, 조교에게는 연락처가 보이지도 검색되지도 않는다", async () => {
+    const t = await seedTwoBranches();
+    const a = await createMember(t.mgrCtx1, { ...baseInput, name: "김하늘", phone: "010-1234-5678", school: "별하고", seatId: t.seats1[2].id });
+    await createMember(t.mgrCtx1, { ...baseInput, name: "박하늘", phone: "010-9999-0000", status: "withdrawn", guardian: { name: "보호자", phone: "010-7777-4321" } });
+    await createMember(t.mgrCtx2, { ...baseInput, name: "김하늘타지점" });
+    expect((await searchMembers(t.mgrCtx1, "하늘")).map((m) => m.name)).toEqual(["김하늘", "박하늘"]); // 등록 회원 먼저, 타 지점 제외
+    expect((await searchMembers(t.mgrCtx1, "별하")).map((m) => m.id)).toEqual([a]);
+    expect((await searchMembers(t.mgrCtx1, "3")).map((m) => m.id)).toEqual([a]); // 좌석 3번
+    expect((await searchMembers(t.mgrCtx1, "5678")).map((m) => m.id)).toEqual([a]);
+    expect((await searchMembers(t.mgrCtx1, "4321")).map((m) => m.name)).toEqual(["박하늘"]); // 보호자 번호
+    expect(await searchMembers(t.asstCtx1, "5678")).toEqual([]);
+    expect((await searchMembers(t.asstCtx1, "하늘"))[0].phone).toBeUndefined();
+    expect(await searchMembers(t.mgrCtx1, "  ")).toEqual([]);
+  });
+
+  it("회원 목록은 한 쪽씩 나오고 전체 수를 함께 준다", async () => {
+    const t = await seedTwoBranches();
+    for (let i = 0; i < 7; i++) await createMember(t.mgrCtx1, { ...baseInput, name: `회원${i}`, status: "prospect", phone: undefined });
+    const p1 = await listMembersPage(t.mgrCtx1, {}, 1, db, 3);
+    expect(p1).toMatchObject({ total: 7, page: 1, pages: 3 });
+    expect(p1.rows.map((m) => m.name)).toEqual(["회원0", "회원1", "회원2"]);
+    expect((await listMembersPage(t.mgrCtx1, {}, 3, db, 3)).rows.map((m) => m.name)).toEqual(["회원6"]);
+    expect((await listMembersPage(t.mgrCtx1, {}, 99, db, 3)).page).toBe(3); // 범위를 넘으면 마지막 쪽
+    expect((await listMembersPage(t.mgrCtx1, { q: "회원3" }, 1, db, 3)).total).toBe(1);
+  });
+
+  it("재등록 버튼: 지난 기간 다음 날부터 같은 길이로 새 등록기간이 쌓인다. 겹치는 기간은 거절한다", async () => {
+    const t = await seedTwoBranches();
+    const id = await createMember(t.mgrCtx1, { ...baseInput, seatId: t.seats1[0].id }); // 09-01 ~ 09-30
+    expect(await renewEnrollment(t.mgrCtx1, id)).toEqual({ startDate: "2026-10-01", endDate: "2026-10-30" });
+    expect((await getMember(t.mgrCtx1, id)).enrollments.map((e) => e.startDate)).toEqual(["2026-10-01", "2026-09-01"]);
+    await expect(renewEnrollment(t.mgrCtx1, id, { startDate: "2026-10-15", endDate: "2026-11-14" })).rejects.toThrow(/겹칩니다/);
+    expect(await renewEnrollment(t.mgrCtx1, id, { startDate: "2026-11-02", endDate: "2026-11-29" })).toEqual({ startDate: "2026-11-02", endDate: "2026-11-29" });
+    await expect(renewEnrollment(t.mentorCtx1, id)).rejects.toThrow(ForbiddenError);
+  });
+
+  it("기간 지난 회원을 한꺼번에 재등록하거나 퇴원 처리한다", async () => {
+    const t = await seedTwoBranches();
+    const a = await createMember(t.mgrCtx1, { ...baseInput, name: "가", seatId: t.seats1[0].id });
+    const b = await createMember(t.mgrCtx1, { ...baseInput, name: "나", seatId: t.seats1[1].id });
+    const other = await createMember(t.mgrCtx2, { ...baseInput, name: "타지점" });
+    const r = await bulkSettleExpired(t.mgrCtx1, [a, other], "renew");
+    expect(r.done).toBe(1);
+    expect(r.failed.map((f) => f.id)).toEqual([other]); // 다른 지점 회원은 건드리지 못한다
+    expect((await getMember(t.mgrCtx1, a)).enrollments).toHaveLength(2);
+    expect(await bulkSettleExpired(t.mgrCtx1, [b], "withdraw")).toMatchObject({ done: 1, failed: [] });
+    expect((await getMember(t.mgrCtx1, b)).status).toBe("withdrawn");
   });
 
   it("이미 사용 중인 좌석에 배정하면 오류 메시지를 낸다", async () => {

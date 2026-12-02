@@ -15,6 +15,7 @@ const ITEMS: { href: string; label: string; hqOnly?: boolean }[] = [
   { href: "/settings/webhooks", label: "메신저 연동" },
   { href: "/settings/audit", label: "감사 로그" },
   { href: "/settings/security", label: "보안 기록", hqOnly: true },
+  { href: "/settings/errors", label: "오류 기록", hqOnly: true },
 ];
 
 export function SettingsNav({ isHq }: { isHq: boolean }) {

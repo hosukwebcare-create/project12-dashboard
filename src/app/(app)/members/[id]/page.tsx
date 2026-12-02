@@ -7,17 +7,19 @@ import { MemberWeekView } from "@/components/app/member-week";
 import { SeatAssignForm } from "@/components/app/seat-assign-form";
 import { FocusBadge, StatusBadge } from "@/components/app/status-badge";
 import { Button } from "@/components/ui/button";
+import { Input } from "@/components/ui/input";
 import { InlineForm } from "@/components/app/inline-form";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { getCtx, MANAGER_ROLES, STAFF_ROLES } from "@/lib/auth/ctx";
-import { fmtDate, fmtDateTime } from "@/lib/format";
+import { fmtDate, fmtDateTime, fmtShortDate } from "@/lib/format";
 import { guarded } from "@/lib/page-guard";
-import { todayKey } from "@/lib/rules/week";
+import { addDays, toDate, toDateKey, todayKey } from "@/lib/rules/week";
 import { cn } from "@/lib/utils";
 import { FILE_KIND_LABEL, listMemberFiles } from "@/modules/files/repo";
 import { listHeroLinks } from "@/modules/hero/repo";
-import { changeStatusAction, transferMemberAction } from "@/modules/members/actions";
+import { memberOverview } from "@/modules/overview/repo";
+import { changeStatusAction, renewMemberAction, transferMemberAction } from "@/modules/members/actions";
 import { getMember, listSeatsWithOccupant, memberTimeline, transferTargets } from "@/modules/members/repo";
 import { MEMBER_STATUSES, STATUS_LABEL } from "@/modules/members/schema";
 import { memberWeek } from "@/modules/rounding/repo";
@@ -63,6 +65,7 @@ async function MemberDetailPage({ params, searchParams }: { params: Promise<{ id
     canManage ? transferTargets(ctx) : Promise.resolve([]),
   ]);
   const week = member.status === "enrolled" || member.status === "paused" ? await memberWeek(ctx, id, weekParam) : null;
+  const overview = await memberOverview(ctx, id, todayKey());
 
   const kindLabel = `${member.memberKind === "adult" ? "성인" : "학생"}${member.studentType ? ` · ${member.studentType}` : ""}`;
   const schoolLabel = member.school ? `${member.school}${member.grade ? ` ${member.grade}학년` : ""}` : "-";
@@ -95,6 +98,10 @@ async function MemberDetailPage({ params, searchParams }: { params: Promise<{ id
   ];
   const custom: [string, ReactNode][] = customDefs.map((d) => [d.label, formatCustomValue(d, member.custom[d.key])]);
 
+  // 재등록 기본값: 가장 늦은 기간 다음 날부터 같은 길이. 등록 이력이 없으면 오늘부터 30일
+  const lastEnr = [...member.enrollments].sort((a, b) => (a.endDate < b.endDate ? 1 : -1))[0];
+  const renewStart = lastEnr ? toDateKey(addDays(lastEnr.endDate, 1)) : todayKey();
+  const renewEnd = toDateKey(addDays(renewStart, lastEnr ? Math.round((toDate(lastEnr.endDate).getTime() - toDate(lastEnr.startDate).getTime()) / 86_400_000) : 29));
   return (
     <div className="mx-auto max-w-5xl">
       {/* 머리: 이름 · 상태 · 요약 한 줄 · 등록기간. 상자 없이 선으로만 나눈다 */}
@@ -179,6 +186,86 @@ async function MemberDetailPage({ params, searchParams }: { params: Promise<{ id
         </TabsList>
 
         <TabsContent value="info" className="mt-4 grid gap-4 md:grid-cols-5">
+          {/* 한눈에: 상담할 때 메뉴를 돌아다니지 않게 출석·벌점·식사·모의고사·결제를 한 줄에 모은다 */}
+          <Card className="md:col-span-5">
+            <CardHeader className="border-b">
+              <CardTitle>한눈에 — 최근 4주</CardTitle>
+            </CardHeader>
+            <CardContent className="grid gap-x-8 gap-y-4 text-sm sm:grid-cols-2 lg:grid-cols-4">
+              <div>
+                <p className="text-xs text-muted-foreground">출석률</p>
+                <p className="mt-1 text-2xl leading-none font-semibold tabular-nums">
+                  {overview.attendanceRate === null ? "-" : overview.attendanceRate}
+                  {overview.attendanceRate === null ? null : <span className="ml-0.5 text-sm font-normal text-muted-foreground">%</span>}
+                </p>
+                <ul className="mt-2 space-y-0.5 text-xs text-muted-foreground tabular-nums">
+                  {overview.weeks.map((w) => (
+                    <li key={w.weekStart} className="flex justify-between gap-2">
+                      <span>{fmtShortDate(w.weekStart)} 주</span>
+                      <span>{w.attendanceDays ? `${w.attended}/${w.attendanceDays}일` : "기록 없음"}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <p className="text-xs text-muted-foreground">벌점</p>
+                <p className={cn("mt-1 text-2xl leading-none font-semibold tabular-nums", overview.points4w > 0 && "text-destructive")}>
+                  {overview.points4w}
+                  <span className="ml-0.5 text-sm font-normal text-muted-foreground">점</span>
+                </p>
+                <ul className="mt-2 space-y-0.5 text-xs text-muted-foreground tabular-nums">
+                  {overview.weeks.map((w) => (
+                    <li key={w.weekStart} className="flex justify-between gap-2">
+                      <span>{fmtShortDate(w.weekStart)} 주</span>
+                      <span className={cn(w.points > 0 && "font-medium text-foreground")}>{w.points}점</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              <div>
+                <p className="text-xs text-muted-foreground">이번 달 식사 · 모의고사</p>
+                <p className="mt-1 text-2xl leading-none font-semibold tabular-nums">
+                  {overview.mealsThisMonth.count}
+                  <span className="ml-0.5 text-sm font-normal text-muted-foreground">식{canManage ? ` · ${overview.mealsThisMonth.amount.toLocaleString("ko-KR")}원` : ""}</span>
+                </p>
+                <ul className="mt-2 space-y-0.5 text-xs text-muted-foreground">
+                  {overview.mockExams.length === 0 ? <li>모의고사 신청 없음</li> : null}
+                  {overview.mockExams.map((e) => (
+                    <li key={`${e.yearMonth}-${e.name}`} className="flex justify-between gap-2">
+                      <span className="truncate">
+                        {e.yearMonth} {e.name}
+                      </span>
+                      <span>{e.paid ? "결제 완료" : "미결제"}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+              {overview.payments ? (
+                <div>
+                  <p className="text-xs text-muted-foreground">좌석 결제 (저장한 건)</p>
+                  {overview.payments.length === 0 ? (
+                    <p className="mt-1 text-sm text-muted-foreground">기록 없음</p>
+                  ) : (
+                    <ul className="mt-1 space-y-1 text-xs tabular-nums">
+                      {overview.payments.map((pmt) => (
+                        <li key={pmt.periodStart} className="flex justify-between gap-2">
+                          <span className="text-muted-foreground">
+                            {fmtDate(pmt.periodStart)}~{fmtDate(pmt.periodEnd).slice(5)}
+                          </span>
+                          <span className={cn("font-medium", pmt.status === "pending" && "text-destructive")}>
+                            {pmt.amount.toLocaleString("ko-KR")}원 · {pmt.status === "paid" ? "완료" : pmt.status === "closed" ? "종료" : "미납"}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                  <Link href={`/payments?status=all&range=all&member=${member.id}`} className="mt-2 inline-block text-xs text-muted-foreground underline underline-offset-2 hover:text-foreground">
+                    결제 대상에서 보기
+                  </Link>
+                </div>
+              ) : null}
+            </CardContent>
+          </Card>
           <Card className="md:col-span-3">
             <CardHeader className="border-b">
               <CardTitle>기본 정보</CardTitle>
@@ -258,6 +345,18 @@ async function MemberDetailPage({ params, searchParams }: { params: Promise<{ id
                     ))}
                   </ul>
                 )}
+                {canManage ? (
+                  <div className="mt-3 border-t border-border/70 pt-3">
+                    <p className="mb-2 text-xs font-medium text-muted-foreground">재등록 — 다음 등록기간 추가</p>
+                    <InlineForm action={renewMemberAction} submitLabel="재등록" className="items-center">
+                      <input type="hidden" name="id" value={member.id} />
+                      <Input name="startDate" type="date" defaultValue={renewStart} aria-label="재등록 시작일" className="w-38" />
+                      <span className="text-muted-foreground">~</span>
+                      <Input name="endDate" type="date" defaultValue={renewEnd} aria-label="재등록 종료일" className="w-38" />
+                    </InlineForm>
+                    <p className="mt-1.5 text-xs text-muted-foreground">지난 기간과 그 결제 기록은 그대로 남고, 결제 대상에 새 기간이 예정으로 생깁니다.</p>
+                  </div>
+                ) : null}
               </CardContent>
             </Card>
           </div>
@@ -389,19 +488,17 @@ async function MemberDetailPage({ params, searchParams }: { params: Promise<{ id
                 <CardTitle>상태 변경</CardTitle>
               </CardHeader>
               <CardContent>
-                <form action={changeStatusAction} className="flex gap-2">
+                <InlineForm action={changeStatusAction} submitLabel="변경" className="flex-nowrap items-center">
                   <input type="hidden" name="id" value={member.id} />
-                  <select name="status" defaultValue={member.status} className="h-9 flex-1 rounded-lg border border-input bg-card px-3 text-sm">
+                  {/* key: 저장된 상태가 바뀌면 다시 그려 선택 칸이 실제 값을 따라가게 한다 */}
+                  <select key={member.status} name="status" defaultValue={member.status} aria-label="회원 상태" className="h-9 flex-1 rounded-lg border border-input bg-card px-3 text-sm">
                     {MEMBER_STATUSES.map((s) => (
                       <option key={s} value={s}>
                         {STATUS_LABEL[s]}
                       </option>
                     ))}
                   </select>
-                  <Button type="submit" variant="outline">
-                    변경
-                  </Button>
-                </form>
+                </InlineForm>
                 <p className="mt-2 text-xs text-muted-foreground">퇴원·상담으로 바꾸면 좌석이 자동으로 해제됩니다</p>
               </CardContent>
             </Card>

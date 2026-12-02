@@ -8,6 +8,12 @@ export type VerifiedSession = SessionData & { issuedAt: number };
 const COOKIE_NAME = "byeolha_session";
 const DEFAULT_TTL = 12 * 60 * 60; // 12시간
 
+/** 세션 키가 쓸 수 있는 상태인지. 없으면 로그인 쿠키를 만들 수 없다 (상태 점검·로그인 안내용) */
+export function sessionSecretOk(): boolean {
+  const s = process.env.SESSION_SECRET;
+  return !!s && s.length >= 32;
+}
+
 function secret(): Uint8Array {
   const s = process.env.SESSION_SECRET;
   if (!s || s.length < 32) throw new Error("SESSION_SECRET 은 32자 이상이어야 합니다");

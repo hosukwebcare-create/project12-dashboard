@@ -1,3 +1,4 @@
+import { ExportLink } from "@/components/app/export-link";
 import Link from "next/link";
 import { InlineForm } from "@/components/app/inline-form";
 import { PageHeader } from "@/components/app/page-header";
@@ -8,20 +9,25 @@ import { fmtDate } from "@/lib/format";
 import { guarded } from "@/lib/page-guard";
 import { cn } from "@/lib/utils";
 import { saveSeatPaymentAction } from "@/modules/payments/actions";
-import { PAYMENT_STATUSES, paymentSummary, paymentTargets } from "@/modules/payments/repo";
+import { PAYMENT_STATUSES, PAYMENT_WINDOW_DAYS, paymentSummary, paymentTargets } from "@/modules/payments/repo";
 
 export const metadata = { title: "결제 대상" };
 
 const won = (n: number) => n.toLocaleString("ko-KR");
 
-type Search = { status?: string };
+type Search = { status?: string; range?: string; member?: string };
 
 async function PaymentsPage({ searchParams }: { searchParams: Promise<Search> }) {
   const ctx = await getCtx();
   const sp = await searchParams;
-  const [all, summary] = await Promise.all([paymentTargets(ctx), paymentSummary(ctx)]);
+  // 기본은 최근·진행 중·미납 저장 건. range=all 이면 지난 등록기간까지 전부 (요약은 항상 기본 범위 기준)
+  const showAll = sp.range === "all";
+  const rangeQuery = showAll ? "&range=all" : "";
+  const [all, summary] = await Promise.all([paymentTargets(ctx, { all: showAll }), paymentSummary(ctx)]);
   const filter = sp.status === "paid" || sp.status === "closed" ? sp.status : sp.status === "all" ? "all" : "pending";
-  const rows = filter === "all" ? all : all.filter((r) => r.status === filter);
+  // member: 회원 찾기에서 넘어온 경우 그 회원의 결제만 본다
+  const one = sp.member ? all.filter((r) => r.memberId === sp.member) : null;
+  const rows = (one ?? all).filter((r) => filter === "all" || r.status === filter);
 
   return (
     <div className="space-y-5">
@@ -29,9 +35,17 @@ async function PaymentsPage({ searchParams }: { searchParams: Promise<Search> })
         title="결제 대상"
         description={`${ctx.branchName} · 좌석 이용료와 식사비를 한 곳에서`}
         actions={
-          <Button asChild variant="outline" size="sm">
-            <Link href="/settings/fees">요금표 · 좌석 등급</Link>
-          </Button>
+          <>
+            {summary.seat.pending > 0 ? (
+              <Button asChild variant="outline" size="sm">
+                <Link href="/alimtalk?unpaid=1">미납 회원에게 알림톡</Link>
+              </Button>
+            ) : null}
+            <ExportLink href={`/api/export/payments${showAll ? "?range=all" : ""}`} />
+            <Button asChild variant="outline" size="sm">
+              <Link href="/settings/fees">요금표 · 좌석 등급</Link>
+            </Button>
+          </>
         }
       />
 
@@ -74,11 +88,19 @@ async function PaymentsPage({ searchParams }: { searchParams: Promise<Search> })
           { key: "closed", label: "종료" },
           { key: "all", label: "전체" },
         ].map((t) => (
-          <Link key={t.key} href={`/payments?status=${t.key}`} className="pill" data-active={filter === t.key}>
+          <Link key={t.key} href={`/payments?status=${t.key}${rangeQuery}`} className="pill" data-active={filter === t.key}>
             {t.label} {t.key === "all" ? all.length : all.filter((r) => r.status === t.key).length}
           </Link>
         ))}
       </nav>
+      <p className="text-xs text-muted-foreground">
+        {showAll
+          ? "지난 등록기간까지 모두 보고 있습니다."
+          : `시작일이 오늘 앞뒤 ${PAYMENT_WINDOW_DAYS}일 안이거나 아직 진행 중인 등록기간, 그리고 미납(예정)으로 저장해 둔 건을 보여 줍니다. 저장한 미납 건은 받을 때까지 남습니다.`}{" "}
+        <Link href={`/payments?status=${filter}${showAll ? "" : "&range=all"}`} className="underline hover:text-foreground">
+          {showAll ? "최근 것만 보기" : "지난 등록기간 모두 보기"}
+        </Link>
+      </p>
 
       <div className="overflow-x-auto rounded-lg bg-card ring-1 ring-border">
         <table className="data-table min-w-[70rem]">

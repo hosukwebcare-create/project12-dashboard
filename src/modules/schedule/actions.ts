@@ -4,11 +4,11 @@ import { revalidatePath } from "next/cache";
 import type { AppointmentKind, AppointmentStatus } from "@/db/schema";
 import { toMessage, type ActionState } from "@/lib/action-utils";
 import { getCtx } from "@/lib/auth/ctx";
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { deleteAppointment, upsertAppointment } from "./repo";
 
 export async function upsertAppointmentAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await upsertAppointment(ctx, {
@@ -34,7 +34,7 @@ export async function upsertAppointmentAction(_p: ActionState, fd: FormData): Pr
 }
 
 export async function deleteAppointmentAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await deleteAppointment(ctx, String(fd.get("id") ?? ""));

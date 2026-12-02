@@ -1,6 +1,7 @@
 "use client";
 
 import { AlertTriangle, ChevronLeft, ChevronRight, CloudOff, Eraser, NotebookPen, Search, Undo2 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState, useTransition } from "react";
 import { flushSync } from "react-dom";
 import { PrintButton } from "@/components/app/print-button";
@@ -42,7 +43,9 @@ type Props = {
   completeAction: (input: { date: string; roundNo: number }) => Promise<{ patch?: CellPatch; summary?: SessionSummary; error?: string }>;
   fillRestAction: (input: { date: string; itemKey: string }) => Promise<{ patch?: CellPatch; error?: string }>;
   /** 표 새로 읽기. 다른 기기(태블릿·PC)가 적은 것을 따라간다 */
-  refreshAction: (input: { date: string }) => Promise<{ cells?: Record<string, DayCell>; completedRounds?: number[]; error?: string }>;
+  refreshAction: (input: { date: string }) => Promise<{ cells?: Record<string, DayCell>; completedRounds?: number[]; today?: string; rosterKey?: string; error?: string }>;
+  /** 이 화면이 그린 명단의 지문. 다시 읽은 것과 다르면 명단이 바뀐 것이다 */
+  rosterKey: string;
 };
 
 /** 다른 기기가 적은 것을 따라가는 간격 */
@@ -125,6 +128,8 @@ type RowProps = {
   rowIndex: number;
   cols: DayColumn[];
   rowCells: (DayCell | undefined)[];
+  /** 이 학생의 하루 벌점 합계. '이 열만 크게 보기'에서도 하루 전체로 센다 */
+  points: number;
   /** 커서가 이 줄에 있으면 그 열 번호, 아니면 -1 */
   cursorCol: number;
   nowRound: number | null;
@@ -141,8 +146,7 @@ type RowProps = {
  * 값이 바뀐 줄(과 커서가 오간 줄)만 다시 그린다. 값 비교는 칸 객체가 같은지로 한다(안 바뀐 칸은 같은 객체를 유지한다).
  */
 const DayRow = memo(
-  function DayRow({ m, cols, rowCells, cursorCol, nowRound, canEdit, big, zoneHeader, valueLabel, onCell }: RowProps) {
-    const pts = sumPoints(rowCells.filter((c): c is DayCell => Boolean(c)));
+  function DayRow({ m, cols, rowCells, points: pts, cursorCol, nowRound, canEdit, big, zoneHeader, valueLabel, onCell }: RowProps) {
     return (
       <Fragment>
         {zoneHeader ? (
@@ -221,11 +225,13 @@ const DayRow = memo(
     a.zoneHeader === b.zoneHeader &&
     a.valueLabel === b.valueLabel &&
     a.onCell === b.onCell &&
+    a.points === b.points &&
     a.rowCells.length === b.rowCells.length &&
     a.rowCells.every((c, i) => c === b.rowCells[i]),
 );
 
-export function DaySheet({ date, isToday, branchName, columns, members, cells: initialCells, rules, completedRounds, canEdit, readOnlyReason, focusRound = null, saveAction, clearAction, copyPrevAction, completeAction, fillRestAction, refreshAction }: Props) {
+export function DaySheet({ date, isToday, branchName, columns, members, cells: initialCells, rules, completedRounds, canEdit, readOnlyReason, focusRound = null, saveAction, clearAction, copyPrevAction, completeAction, fillRestAction, refreshAction, rosterKey }: Props) {
+  const router = useRouter();
   const [cells, setCells] = useState(initialCells);
   const [pen, setPen] = useState<Pen>({ kind: "a" });
   const [q, setQ] = useState("");
@@ -241,7 +247,7 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
   const [undo, setUndo] = useState<{ addr: CellAddr; prev: DayCell | null; gradeOnly: boolean }[]>([]);
   const [menuCol, setMenuCol] = useState<DayColumn | null>(null);
   const [ask, setAsk] = useState<{ kind: "copy" | "complete" | "fill"; col: DayColumn } | null>(null);
-  const [detail, setDetail] = useState<{ member: DayMember; col: DayColumn; draft: { grade: Grade | null; penaltyRuleId: string | null; note: string; isIssue: boolean } } | null>(null);
+  const [detail, setDetail] = useState<{ member: DayMember; col: DayColumn; opened: { grade: Grade | null; penaltyRuleId: string | null }; draft: { grade: Grade | null; penaltyRuleId: string | null; note: string; isIssue: boolean } } | null>(null);
   const [printBlank, setPrintBlank] = useState(false);
   const [completed, setCompleted] = useState(() => new Set(completedRounds));
   const [focus, setFocus] = useState<string | null>(() => (focusRound ? colId({ itemKey: ROUND_KEY, roundNo: focusRound }) : null));
@@ -305,6 +311,14 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
     writeQueue(q2);
     setQueued(q2.length);
   }
+  /** 이 칸에 쌓여 있던 예전 입력을 버린다. 더 새 값이 서버에 저장됐는데 예전 값이 나중에 전송되면 그것으로 덮인다 */
+  function dropQueued(addr: CellAddr) {
+    const before = readQueue();
+    const after = before.filter((x) => !sameCell(x.input, addr));
+    if (after.length === before.length) return;
+    writeQueue(after);
+    setQueued(after.length);
+  }
 
   // 와이파이가 끊기는 자리에서도 적은 것은 브라우저에 쌓아 두었다가 연결되면 다시 보낸다.
   // 다른 날짜로 쌓인 것도 보내지만, 화면(이 날짜의 표)에는 이 날짜 것만 반영한다 — 칸 주소에 날짜가 없다.
@@ -313,22 +327,30 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
     flushing.current = true;
     writeSeq.current += 1;
     try {
-      let list = readQueue();
-      const rest: QueuedOp[] = [];
+      // 보내는 동안에도 새 입력이 대기열에 쌓인다(끊긴 자리에서 계속 누르는 경우). 끝에 처음 읽은 목록으로 덮어쓰면
+      // 그 입력들이 지워져 화면에만 남았다가 다음 새로 읽기 때 사라진다. 처리한 것만 골라서 뺀다.
+      const done = new Set<string>();
+      const rejected: string[] = [];
       const merged: CellPatch = {};
-      for (const item of list) {
+      for (const item of readQueue()) {
+        const key = JSON.stringify(item);
+        // 그사이 같은 칸에 더 새 입력이 들어와 이 항목이 대기열에서 빠졌으면 보내지 않는다
+        if (!readQueue().some((x) => JSON.stringify(x) === key)) continue;
         try {
           const res = item.op === "save" ? await saveAction(item.input) : await clearAction(item.input);
-          if (res.error) continue; // 서버가 거부한 입력은 버린다
-          if (item.input.date === date && res.patch) Object.assign(merged, res.patch);
+          done.add(key);
+          if (res.error) rejected.push(res.error);
+          else if (item.input.date === date && res.patch) Object.assign(merged, res.patch);
         } catch {
-          rest.push(item);
+          /* 아직 연결이 안 된다 — 대기열에 둔다 */
         }
       }
-      list = rest;
-      writeQueue(list);
-      setQueued(list.length);
+      const left = readQueue().filter((x) => !done.has(JSON.stringify(x)));
+      writeQueue(left);
+      setQueued(left.length);
       applyPatch(merged);
+      // 서버가 받지 않은 입력은 말없이 버리지 않는다. 표는 곧 다시 읽혀 서버 값으로 돌아간다
+      if (rejected.length) setError(`쌓아 둔 입력 ${rejected.length}건을 저장하지 못했습니다: ${rejected[0]} — 표를 새로 읽으니 다시 확인해 주세요`);
     } finally {
       flushing.current = false;
     }
@@ -347,6 +369,12 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
+  // 명단이 바뀐 것을 알아채면 화면을 한 번 새로 받는다. 같은 지문으로 거듭 요청하지 않게 마지막으로 본 값을 기억한다
+  const rosterRef = useRef(rosterKey);
+  useEffect(() => {
+    rosterRef.current = rosterKey;
+  }, [rosterKey]);
+
   // 다른 기기가 적은 것을 따라간다. 이 화면에서 보내는 중인 것이 있으면 이번 차례는 건너뛴다
   useEffect(() => {
     let stopped = false;
@@ -361,6 +389,17 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
         return;
       }
       if (stopped || res.error || !res.cells) return;
+      // 밤새 열어 둔 '오늘' 표: 날짜가 바뀌었으면 새 날짜의 표로 넘어간다. 그대로 두면 오늘 도는 회차가 어제 표에 적힌다
+      if (isToday && res.today && res.today !== date) {
+        router.replace("/rounding");
+        return;
+      }
+      // 등록·퇴원·자리 이동으로 명단이 바뀌었으면 화면을 새로 받는다(적어 둔 칸은 그대로 남는다).
+      // 낡은 명단으로 '회차 완료'를 누르면 화면에 없는 학생까지 a 가 된다
+      if (res.rosterKey && res.rosterKey !== rosterRef.current) {
+        rosterRef.current = res.rosterKey;
+        router.refresh();
+      }
       // 읽는 사이에 이 화면에서 적은 것이 있으면 읽은 것이 더 오래됐을 수 있어 버린다
       if (seq !== writeSeq.current || inflight.current > 0) return;
       const fresh = res.cells;
@@ -378,7 +417,7 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
       clearInterval(id);
       document.removeEventListener("visibilitychange", onVisible);
     };
-  }, [date, refreshAction]);
+  }, [date, isToday, refreshAction, router]);
 
   // 오늘 돌 회차를 화면 안으로
   const nowRef = useRef<HTMLTableCellElement | null>(null);
@@ -440,6 +479,8 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
           enqueue(op);
           return;
         }
+        // 서버가 답했다(저장했든 거절했든). 이 칸에 쌓여 있던 예전 입력은 이제 낡은 것이다
+        dropQueued(addr);
         if (res.error) {
           setError(`${member.name} ${col.label}: ${res.error}`);
           setLocal(addr, prev);
@@ -474,7 +515,8 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
 
   function openDetail(member: DayMember, col: DayColumn) {
     const c = at(member.memberId, col);
-    setDetail({ member, col, draft: { grade: c?.grade ?? null, penaltyRuleId: c?.penaltyRuleId ?? null, note: c?.note ?? "", isIssue: c?.isIssue ?? false } });
+    const opened = { grade: c?.grade ?? null, penaltyRuleId: c?.penaltyRuleId ?? null };
+    setDetail({ member, col, opened, draft: { ...opened, note: c?.note ?? "", isIssue: c?.isIssue ?? false } });
   }
 
   /** 펜은 등급만 바꾼다. 메모·이슈 표시는 서버에 있는 그대로 둔다(PC 에서 적은 메모를 태블릿이 지우지 않게) */
@@ -747,6 +789,9 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
               </Button>
             </div>
           ) : null}
+          <span className="text-xs font-medium tabular-nums" aria-live="polite">
+            완료 {roundCols.filter((c) => completed.has(c.roundNo)).length}/{roundCols.length}회차
+          </span>
           <span className="text-xs text-muted-foreground">{pending ? "저장 중…" : canEdit ? `펜: ${penLabel(pen)} — 칸을 누르면 적힙니다` : (readOnlyReason ?? "읽기 전용 — 칸을 누르면 메모가 보입니다")}</span>
           {queued > 0 ? (
             <button type="button" onClick={flushQueue} className="inline-flex items-center gap-1 rounded-md bg-amber-50 px-2 py-1 text-xs font-medium text-amber-900">
@@ -802,6 +847,7 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
                   rowIndex={r}
                   cols={shownCols}
                   rowCells={shownCols.map((c) => cells[cellKey(m.memberId, c.itemKey, c.roundNo)])}
+                  points={sumPoints(columns.map((c) => cells[cellKey(m.memberId, c.itemKey, c.roundNo)]).filter((c): c is DayCell => Boolean(c)))}
                   cursorCol={cursor?.row === r ? cursor.col : -1}
                   nowRound={nowRound}
                   canEdit={canEdit}
@@ -977,7 +1023,12 @@ export function DaySheet({ date, isToday, branchName, columns, members, cells: i
                     disabled={!detail.draft.grade}
                     onClick={() => {
                       const d = detail.draft;
-                      if (d.grade) commit(detail.member, detail.col, { grade: d.grade, penaltyRuleId: d.grade === "p" ? d.penaltyRuleId : null, note: d.note.trim() || null, isIssue: d.isIssue });
+                      // 창을 열어 메모만 적는 사이 다른 기기가 등급을 바꿨을 수 있다. 여기서 등급을 건드리지 않았으면 지금 표의 등급을 그대로 둔다
+                      const now = at(detail.member.memberId, detail.col);
+                      const untouched = d.grade === detail.opened.grade && d.penaltyRuleId === detail.opened.penaltyRuleId;
+                      const grade = untouched && now ? now.grade : d.grade;
+                      const ruleId = untouched && now ? now.penaltyRuleId : d.penaltyRuleId;
+                      if (grade) commit(detail.member, detail.col, { grade, penaltyRuleId: grade === "p" ? ruleId : null, note: d.note.trim() || null, isIssue: d.isIssue });
                       setDetail(null);
                     }}
                   >

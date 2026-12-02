@@ -5,7 +5,7 @@ import { redirect } from "next/navigation";
 import { clearSessionCookie, setSessionCookie } from "@/lib/auth/cookies";
 import { buildCtx, getCtx } from "@/lib/auth/ctx";
 import { checkLoginIp, clearLoginFailures, recordLoginFailure } from "@/lib/auth/login-throttle";
-import { sessionCookie, verifySession } from "@/lib/auth/session";
+import { sessionCookie, sessionSecretOk, verifySession } from "@/lib/auth/session";
 import { clientIp, userAgentOf } from "@/lib/client-ip";
 import { safeNextPath } from "@/lib/safe-next";
 import { authenticate, LOCK_MINUTES } from "@/modules/auth/login";
@@ -19,6 +19,11 @@ export async function login(_prev: LoginState, formData: FormData): Promise<Logi
   const password = String(formData.get("password") ?? "");
   const next = String(formData.get("next") ?? "");
   if (!loginId || !password) return { error: "아이디와 비밀번호를 입력하세요" };
+  // 세션 키 없이 뜬 서버는 쿠키를 만들 수 없다. 오류 화면 대신 무엇이 빠졌는지 알려 준다
+  if (!sessionSecretOk()) {
+    console.error("[login] SESSION_SECRET 이 없거나 32자 미만입니다. 환경 변수를 넣고 다시 배포하세요");
+    return { error: "서버 설정이 끝나지 않아 로그인할 수 없습니다. 관리자에게 '세션 키(SESSION_SECRET) 없음'이라고 알려 주세요" };
+  }
 
   // 아이디를 바꿔 가며 찍어 보는 시도는 계정 잠금으로 못 막으므로 IP 로도 막는다
   const h = await headers();

@@ -3,9 +3,9 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { db } from "@/db/client";
 import { boardItems, branches, memberships, penaltyRules, seats, users } from "@/db/schema";
 import { buildCtx } from "@/lib/auth/ctx";
-import { verifyPassword } from "@/lib/auth/password";
+import { hashPassword, verifyPassword } from "@/lib/auth/password";
 import { ValidationError } from "@/lib/errors";
-import { ensureDefaults, needsSetup, runSetup } from "@/modules/setup/repo";
+import { createFirstBranch, ensureDefaults, needsFirstBranch, needsSetup, runSetup } from "@/modules/setup/repo";
 import { seedTwoBranches } from "./helpers";
 import { resetDb } from "./setup";
 
@@ -43,6 +43,32 @@ describe("처음 설정", () => {
     await expect(runSetup({ hqLoginId: "hq", hqName: "본사", hqPassword: "strongpass12", branch: { code: "A1", name: "x", seatCount: 1, roundsPerDay: 12, managerLoginId: "hq", managerPassword: "strongpass12" } })).rejects.toThrow(/달라야/);
     expect(await needsSetup()).toBe(true);
     expect((await db.select().from(users)).length).toBe(0);
+  });
+
+  it("지점 없이 본사 계정만 있으면 '첫 지점 만들기'가 열리고, 본사 비밀번호로 확인한 뒤 지점을 만들면 로그인할 수 있다", async () => {
+    await runSetup({ hqLoginId: "hq", hqName: "본사", hqPassword: "strongpass12" });
+    const [hq] = await db.select().from(users).where(eq(users.loginId, "hq"));
+    expect(await buildCtx(hq.id, null)).toBeNull(); // 지점이 없어 로그인할 수 없는 상태
+    expect(await needsFirstBranch()).toBe(true);
+
+    const branch = { code: "dt2", name: "동탄2", seatCount: 3, roundsPerDay: 12 };
+    await expect(createFirstBranch({ hqLoginId: "hq", hqPassword: "wrongpass99", branch })).rejects.toThrow(/아이디 또는 비밀번호/);
+    await expect(createFirstBranch({ hqLoginId: "hq", hqPassword: "strongpass12", branch: { ...branch, code: "동탄" } })).rejects.toThrow(/지점 코드/);
+    expect((await db.select().from(branches)).length).toBe(0);
+
+    const id = await createFirstBranch({ hqLoginId: "hq", hqPassword: "strongpass12", branch });
+    expect(await needsFirstBranch()).toBe(false);
+    expect((await db.select().from(seats).where(eq(seats.branchId, id))).length).toBe(3);
+    expect((await buildCtx(hq.id, null))?.branchName).toBe("동탄2");
+    // 지점이 생긴 뒤에는 다시 쓸 수 없다
+    await expect(createFirstBranch({ hqLoginId: "hq", hqPassword: "strongpass12", branch: { ...branch, code: "DT3" } })).rejects.toThrow(/이미 지점이/);
+  });
+
+  it("본사 관리자가 아닌 계정으로는 첫 지점을 만들 수 없다", async () => {
+    await runSetup({ hqLoginId: "hq", hqName: "본사", hqPassword: "strongpass12" });
+    await db.insert(users).values({ loginId: "staff", name: "직원", passwordHash: await hashPassword("staffpass12") });
+    await expect(createFirstBranch({ hqLoginId: "staff", hqPassword: "staffpass12", branch: { code: "DT2", name: "동탄2", seatCount: 0, roundsPerDay: 12 } })).rejects.toThrow(/본사 관리자/);
+    expect((await db.select().from(branches)).length).toBe(0);
   });
 
   it("기본값 보장은 이미 있는 규칙을 건드리지 않는다", async () => {

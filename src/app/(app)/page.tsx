@@ -14,6 +14,8 @@ import { todayKey } from "@/lib/rules/week";
 import { cn } from "@/lib/utils";
 import { dashboard, hqOverview } from "@/modules/dashboard/repo";
 import { openRequestCount, unreadNoteCount } from "@/modules/handover/repo";
+import { ExpiredBulk } from "@/components/app/expired-bulk";
+import { settleExpiredAction } from "@/modules/members/actions";
 import { paymentSummary } from "@/modules/payments/repo";
 import { upcomingAppointments } from "@/modules/schedule/repo";
 import { clockInAction, clockOutAction } from "@/modules/worklog/actions";
@@ -68,7 +70,7 @@ async function DashboardPage() {
     missingWeekly: d.missingWeekly,
     weekStart: d.weekStart,
     expiring: d.expiring,
-    openIssues: d.openIssues,
+    openIssues: d.openIssueSeverities.map((severity) => ({ severity })),
     money: money ? { pending: money.seat.pending + money.meal.pending, amount: money.total, unpriced: money.unpriced } : null,
     unreadNotes,
     openRequests,
@@ -80,7 +82,15 @@ async function DashboardPage() {
       <PageHeader title="대시보드" description={`${ctx.branchName} · ${fmtShortDate(today)} · ${ROLE_LABEL[ctx.role]} ${ctx.userName}`} />
 
       {overview ? (
-        <Panel title="전 지점 요약" aside="상단의 지점 선택으로 전환하면 아래 내용이 그 지점 기준으로 바뀝니다" className="mb-5">
+        <Panel
+          title="전 지점 요약"
+          aside={
+            <Link href="/hq" className="hover:text-foreground hover:underline">
+              미납·받은 돈·급여까지 전 지점 현황 열기
+            </Link>
+          }
+          className="mb-5"
+        >
           <div className="overflow-x-auto">
             <table className="w-full text-[13px]">
               <thead>
@@ -90,7 +100,7 @@ async function DashboardPage() {
                   <th className={cn(TH, "text-right")}>오늘 라운딩</th>
                   <th className={cn(TH, "text-right")}>미해결 이슈</th>
                   <th className={cn(TH, "text-right")}>상담 미작성</th>
-                  <th className={cn(TH, "text-right")}>주간 벌점(상위5 합)</th>
+                  <th className={cn(TH, "text-right")}>주간 벌점</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-border">
@@ -122,14 +132,14 @@ async function DashboardPage() {
               <RoundsStrip days={d.recentRounds} perDay={d.roundsPerDay} />
             </StatCard>
             <StatCard label="이번 주 상담일지 미작성" value={d.missingWeekly} unit="명" tone={d.missingWeekly > 0 ? "warning" : "default"} href={`/counsel/weekly?week=${d.weekStart}`} hint={`${fmtShortDate(d.weekStart)} 주 상담일지 열기`} />
-            <StatCard label="등록 만료 임박 (7일)" value={d.expiring.length} unit="명" tone={d.expiring.length > 0 ? "warning" : "default"} href="/members?tab=enrolled" hint="회원 목록 열기" />
+            <StatCard label="등록 만료 임박 · 지남" value={d.expiring.length} unit="명" tone={d.expiring.length > 0 ? "warning" : "default"} href="/members?status=enrolled" hint="회원 목록 열기" />
           </div>
 
           <Panel
             title="미해결 이슈"
             aside={
               <Link href="/issues" className="hover:text-foreground hover:underline">
-                {d.openIssues.length}건 · 이슈함 열기
+                {d.openIssueCount}건 · 이슈함 열기
               </Link>
             }
           >
@@ -248,9 +258,9 @@ async function DashboardPage() {
             </Panel>
           ) : null}
 
-          <Panel title="등록 만료 임박" aside="7일 안">
+          <Panel title="등록 만료" aside="7일 안 · 지난 것 포함">
             {d.expiring.length === 0 ? (
-              <Empty>이번 주 만료 예정이 없습니다</Empty>
+              <Empty>만료가 임박했거나 지난 회원이 없습니다</Empty>
             ) : (
               <table className="w-full text-[13px]">
                 <thead>
@@ -258,7 +268,7 @@ async function DashboardPage() {
                     <th className={cn(TH, "w-12 text-right")}>좌석</th>
                     <th className={TH}>이름</th>
                     <th className={cn(TH, "text-right")}>종료일</th>
-                    <th className={cn(TH, "w-14 text-right")}>남은</th>
+                    <th className={cn(TH, "w-20 text-right")}>남은</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-border">
@@ -271,12 +281,13 @@ async function DashboardPage() {
                         </Link>
                       </td>
                       <td className={cn(TD, "text-right whitespace-nowrap text-muted-foreground")}>{fmtDate(e.endDate)}</td>
-                      <td className={cn(TD, "text-right", e.daysLeft <= 3 ? "font-semibold text-destructive" : "")}>{e.daysLeft}일</td>
+                      <td className={cn(TD, "text-right whitespace-nowrap", e.daysLeft <= 3 ? "font-semibold text-destructive" : "")}>{e.daysLeft < 0 ? `${-e.daysLeft}일 지남` : `${e.daysLeft}일`}</td>
                     </tr>
                   ))}
                 </tbody>
               </table>
             )}
+            {canSeeMoney && d.expiring.some((e) => e.daysLeft < 0) ? <ExpiredBulk rows={d.expiring.filter((e) => e.daysLeft < 0)} action={settleExpiredAction} /> : null}
           </Panel>
 
           <Panel title="벌점 상위" aside="이번 주">

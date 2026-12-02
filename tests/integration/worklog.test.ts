@@ -283,15 +283,21 @@ describe("출퇴근 시계", () => {
     await expect(clockOut(t.asstCtx1, D, at(18))).rejects.toThrow(/출근을 먼저/);
   });
 
-  it("출퇴근으로 잰 시간은 타임 체크를 고쳐도 그대로다", async () => {
+  it("급여 기준은 타임이다: 타임을 체크한 날은 출퇴근으로 9시간을 찍어도 타임 시간이 인정 시간이다", async () => {
     const t = await seedSlots();
+    // 출근 → 타임 체크 → 퇴근 (현장의 보통 순서)
     await clockIn(t.asstCtx1, D, at(9));
-    await clockOut(t.asstCtx1, D, at(18));
-    // 어느 타임을 맡았는지는 따로 남기되, 잰 시간은 바뀌지 않는다
-    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: ["t1"], overtimeX100: 0, overtimeReason: null, note: null });
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: ["t1", "t2"], overtimeX100: 0, overtimeReason: null, note: null });
+    expect(await clockOut(t.asstCtx1, D, at(18))).toBe(150);
     const s = (await myWorkClock(t.asstCtx1, D))!;
-    expect(s.hoursX100).toBe(900);
-    expect((await myWorkLog(t.asstCtx1, D))!.slotKeys).toEqual(["t1"]);
+    expect(s.hoursX100).toBe(150);
+    expect(s.clockOutAt).toBe(at(18).toISOString()); // 출퇴근 시각은 증빙으로 남는다
+    // 퇴근한 뒤에 타임을 고쳐도 타임 시간을 따른다
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: ["t1"], overtimeX100: 0, overtimeReason: null, note: null });
+    expect((await myWorkLog(t.asstCtx1, D))!.hoursX100).toBe(50);
+    // 타임을 다 풀면 출퇴근으로 잰 시간으로 돌아간다
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: [], overtimeX100: 0, overtimeReason: null, note: null });
+    expect((await myWorkLog(t.asstCtx1, D))!.hoursX100).toBe(900);
   });
 
   it("본사 확인이 끝난 날은 출퇴근을 고칠 수 없다", async () => {
@@ -398,5 +404,113 @@ describe("근무시간 부풀리기 방지", () => {
     await upsertStaffProfile(t.hqCtx1, { userId: t.users.mgr1.id, employmentType: "원장", hourlyRate: 15000, workDays: "월~금", direct: true });
     // 조교 시급은 지점장이 정한다
     await upsertStaffProfile(t.mgrCtx1, { userId: t.users.asst1.id, employmentType: "주간조교", hourlyRate: 11000, workDays: null, direct: true });
+  });
+});
+
+describe("근무시간 정확도", () => {
+  beforeEach(resetDb);
+  const D = "2026-09-09"; // 수요일
+  const NEXT = "2026-09-10";
+  const at = (h: number, m = 0, day = D) => new Date(`${day}T${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:00+09:00`);
+
+  it("퇴근을 누르지 않고 16시간이 지나면, 뒤늦은 퇴근으로 하루를 통째로 근무시간으로 만들 수 없다", async () => {
+    const t = await seedSlots();
+    await clockIn(t.asstCtx1, D, at(16));
+    await expect(clockOut(t.asstCtx1, D, at(15, 55, NEXT))).rejects.toThrow(/16시간/);
+    const log = (await myWorkLog(t.asstCtx1, D))!;
+    expect(log.clockOutAt).toBeNull();
+    expect(log.hoursX100).toBe(0);
+  });
+
+  it("자정을 넘겨 일한 사람은 다음 날 화면에서도 근무 중으로 보이고 퇴근할 수 있다", async () => {
+    const t = await seedSlots();
+    await clockIn(t.asstCtx1, D, at(22));
+    const s = (await myWorkClock(t.asstCtx1, NEXT, db, at(1, 0, NEXT)))!;
+    expect(s.date).toBe(D); // 어제 열어 둔 출근을 이어서 보여 준다
+    expect(s.clockInAt).toBe(at(22).toISOString());
+    expect(s.clockOutAt).toBeNull();
+    expect(await clockOut(t.asstCtx1, s.date, at(2, 0, NEXT))).toBe(400);
+    // 퇴근한 뒤에는 오늘 날짜의 빈 카드로 돌아간다
+    expect((await myWorkClock(t.asstCtx1, NEXT, db, at(2, 5, NEXT)))!).toMatchObject({ date: NEXT, clockInAt: null });
+    // 16시간이 넘은 어제 출근은 이어 보여 주지 않는다 (퇴근을 잊은 것)
+    await clockIn(t.asstCtx1, NEXT, at(8, 0, NEXT));
+    expect((await myWorkClock(t.asstCtx1, "2026-09-11", db, at(9, 0, "2026-09-11")))!).toMatchObject({ date: "2026-09-11", clockInAt: null });
+  });
+
+  it("타임 체크 없이 출퇴근만 찍은 날은 잰 시간이 인정 시간이고, 타임을 체크하면 타임 시간으로 바뀐다", async () => {
+    const t = await seedSlots();
+    await clockIn(t.asstCtx1, D, at(9));
+    await clockOut(t.asstCtx1, D, at(23, 50)); // 퇴근을 늦게 눌러 14.83시간이 됐다
+    expect((await myWorkLog(t.asstCtx1, D))!.hoursX100).toBe(1483);
+    // 초과근무만 적는다 — 타임 체크는 그대로이므로 시간도 그대로
+    await patchWorkLog(t.mgrCtx1, { userId: t.users.asst1.id, date: D, overtimeX100: 50, overtimeReason: "행사" });
+    expect((await myWorkLog(t.asstCtx1, D))!.hoursX100).toBe(1483);
+    // 지점장이 실제 맡은 타임을 체크하면 그 타임 시간으로 바로잡힌다
+    await patchWorkLog(t.mgrCtx1, { userId: t.users.asst1.id, date: D, slotKeys: ["t1", "t2"] });
+    expect((await myWorkLog(t.asstCtx1, D))!).toMatchObject({ hoursX100: 150, overtimeX100: 50 });
+  });
+
+  it("시급을 올려도 지난 달 예상 급여는 바뀌지 않는다. 지난 달 시급은 그 달에서 고친다", async () => {
+    const t = await seedSlots(); // 조교1 시급 10,000 (처음부터)
+    const log = (date: string) => saveWorkLog(t.asstCtx1, { date, slotKeys: ["t2"], overtimeX100: 0, overtimeReason: null, note: null }); // 1시간
+    await log("2026-08-12");
+    await log("2026-09-09");
+    await log("2026-10-07");
+    const pay = async (m: string) => (await monthlySummary(t.mgrCtx1, m))[0];
+
+    // 9월부터 12,000
+    await patchStaffProfile(t.mgrCtx1, t.users.asst1.id, { hourlyRate: 12000 }, undefined, "2026-09");
+    expect(await pay("2026-08")).toMatchObject({ hourlyRate: 10000, estimatedPay: 10000 });
+    expect(await pay("2026-09")).toMatchObject({ hourlyRate: 12000, estimatedPay: 12000 });
+    expect(await pay("2026-10")).toMatchObject({ hourlyRate: 12000, estimatedPay: 12000 });
+    expect((await listStaff(t.mgrCtx1)).find((x) => x.userId === t.users.asst1.id)!.hourlyRate).toBe(12000);
+
+    // 8월 시급이 사실은 9,000 이었다: 8월에서 고친다. 9월 이후는 그대로
+    await patchStaffProfile(t.mgrCtx1, t.users.asst1.id, { hourlyRate: 9000 }, undefined, "2026-08");
+    expect(await pay("2026-08")).toMatchObject({ hourlyRate: 9000, estimatedPay: 9000 });
+    expect(await pay("2026-09")).toMatchObject({ estimatedPay: 12000 });
+    expect((await listStaff(t.mgrCtx1)).find((x) => x.userId === t.users.asst1.id)!.hourlyRate).toBe(12000); // 최신 시급은 그대로
+    // 8월 화면에서 지금 시급과 같은 값(12,000)으로 고쳐도 저장된다
+    await patchStaffProfile(t.mgrCtx1, t.users.asst1.id, { hourlyRate: 12000 }, undefined, "2026-08");
+    expect(await pay("2026-08")).toMatchObject({ estimatedPay: 12000 });
+    // 이력이 시작되기 전의 달(7월)은 가장 이른 시급을 쓴다
+    await log("2026-07-08");
+    expect((await pay("2026-07")).estimatedPay).toBe(10000);
+  });
+
+  it("타임의 인정 시간을 바꾼 뒤 지난 근무에 메모·초과근무만 고쳐도 그날 인정 시간은 바뀌지 않는다", async () => {
+    const t = await seedSlots();
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: ["t1", "t2"], overtimeX100: 0, overtimeReason: null, note: null });
+    expect((await myWorkLog(t.asstCtx1, D))!.hoursX100).toBe(150);
+    const t2 = (await listShiftSlots(t.mgrCtx1)).find((s) => s.key === "t2")!;
+    await upsertShiftSlot(t.mgrCtx1, { id: t2.id, key: "t2", label: "2타임", startTime: "09:30", endTime: "11:00", minutes: 90, weekend: false, sort: 2, active: true });
+
+    await patchWorkLog(t.mgrCtx1, { userId: t.users.asst1.id, date: D, overtimeX100: 25, overtimeReason: "정리" });
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: ["t2", "t1"], overtimeX100: 25, overtimeReason: "정리", note: "메모" });
+    expect((await myWorkLog(t.asstCtx1, D))!).toMatchObject({ hoursX100: 150, note: "메모" });
+    // 체크를 실제로 바꾸면 지금 설정으로 다시 계산한다
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: ["t2"], overtimeX100: 25, overtimeReason: "정리", note: "메모" });
+    expect((await myWorkLog(t.asstCtx1, D))!.hoursX100).toBe(150); // 90분
+  });
+
+  it("근무 기록이 가리키는 타임은 키를 바꿀 수 없다 (기록이 고아가 된다). 이름·시간은 바꿀 수 있다", async () => {
+    const t = await seedSlots();
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: ["t1"], overtimeX100: 0, overtimeReason: null, note: null });
+    const slots = await listShiftSlots(t.mgrCtx1);
+    const t1 = slots.find((s) => s.key === "t1")!;
+    const t2 = slots.find((s) => s.key === "t2")!;
+    await expect(upsertShiftSlot(t.mgrCtx1, { id: t1.id, key: "morning", label: "1타임", startTime: "09:00", endTime: "09:30", minutes: 30, weekend: false, sort: 1, active: true })).rejects.toThrow(/근무 기록이 있어/);
+    await upsertShiftSlot(t.mgrCtx1, { id: t1.id, key: "t1", label: "아침", startTime: "09:00", endTime: "09:30", minutes: 30, weekend: false, sort: 1, active: true });
+    // 아직 아무도 체크하지 않은 타임은 키를 바꿔도 된다
+    await upsertShiftSlot(t.mgrCtx1, { id: t2.id, key: "t2b", label: "2타임", startTime: "09:30", endTime: "10:30", minutes: 60, weekend: false, sort: 2, active: true });
+    expect((await listShiftSlots(t.mgrCtx1)).map((s) => s.key)).toEqual(["t1", "t2b", "w1"]);
+  });
+
+  it("예상 급여는 반 원 단위에서 내려가지 않는다 (0.35시간 × 10,330원 = 3,616원)", async () => {
+    const t = await seedSlots();
+    await upsertStaffProfile(t.hqCtx1, { userId: t.users.asst1.id, employmentType: "주간조교", hourlyRate: 10330, workDays: "월~수", direct: true }, undefined, "2026-09");
+    await saveWorkLog(t.asstCtx1, { date: D, slotKeys: [], overtimeX100: 35, overtimeReason: "정리", note: null });
+    const [row] = await monthlySummary(t.mgrCtx1, "2026-09");
+    expect(row.estimatedPay).toBe(3616);
   });
 });

@@ -1,4 +1,4 @@
-import { and, asc, eq, ne } from "drizzle-orm";
+import { and, asc, eq, isNotNull, isNull, lte, or } from "drizzle-orm";
 import { db as defaultDb, type Db, type Tx } from "@/db/client";
 import { eventOutbox, webhookEndpoints } from "@/db/schema";
 import { MANAGER_ROLES, requireRole, type Ctx } from "@/lib/auth/ctx";
@@ -58,24 +58,38 @@ export const fetchSender: Sender = async (url, body, headers = { "Content-Type":
   return { ok: res.ok, status: res.status };
 };
 
+/** 자동으로 다시 보내는 횟수와 간격(분). 다 실패하면 failed 로 두고 사람이 '다시 보내기'를 누른다 */
+export const OUTBOX_MAX_ATTEMPTS = 5;
+const RETRY_DELAY_MIN = [1, 5, 15, 60];
+
 /**
  * 대기 이벤트를 구독 웹훅으로 전송한다. 메신저는 주소로 알아낸다(webhookFormat):
  * Slack/Mattermost/Rocket.Chat 은 { text } JSON, 잔디(wh.jandi.com)는 잔디 커넥트 형식.
+ *
+ * 실패하면 간격을 두고 스스로 다시 보낸다(메신저가 잠깐 안 받는 일은 흔하다). 받은 채널은 deliveredTo 에 적어 두어
+ * 다시 보낼 때 같은 글이 두 번 올라가지 않게 한다.
  */
-export async function dispatchOutbox(sender: Sender = fetchSender, limit = 50, db: Db = defaultDb): Promise<{ sent: number; failed: number }> {
-  const pending = await db.select().from(eventOutbox).where(eq(eventOutbox.status, "pending")).orderBy(asc(eventOutbox.createdAt)).limit(limit);
+export async function dispatchOutbox(sender: Sender = fetchSender, limit = 50, db: Db = defaultDb, now: Date = new Date()): Promise<{ sent: number; failed: number }> {
+  const pending = await db
+    .select()
+    .from(eventOutbox)
+    .where(and(eq(eventOutbox.status, "pending"), or(isNull(eventOutbox.nextAttemptAt), lte(eventOutbox.nextAttemptAt, now))))
+    .orderBy(asc(eventOutbox.createdAt))
+    .limit(limit);
   let sent = 0;
   let failed = 0;
   for (const ev of pending) {
     const endpoints = await db.select().from(webhookEndpoints).where(and(eq(webhookEndpoints.branchId, ev.branchId), eq(webhookEndpoints.active, true)));
-    const targets = endpoints.filter((e) => e.events.includes(ev.type));
+    const delivered = new Set(ev.deliveredTo);
+    const targets = endpoints.filter((e) => e.events.includes(ev.type) && !delivered.has(e.id));
     let allOk = true;
     let lastError: string | null = null;
     for (const t of targets) {
       try {
         const req = buildWebhookRequest(webhookFormat(t.url), ev);
         const r = await sender(t.url, req.body, req.headers);
-        if (!r.ok) {
+        if (r.ok) delivered.add(t.id);
+        else {
           allOk = false;
           lastError = `${t.name}: HTTP ${r.status}`;
         }
@@ -84,23 +98,31 @@ export async function dispatchOutbox(sender: Sender = fetchSender, limit = 50, d
         lastError = `${t.name}: ${e instanceof Error ? e.message : "오류"}`;
       }
     }
+    const attempts = ev.attempts + 1;
+    const deliveredTo = [...delivered];
     if (allOk) {
       sent++;
-      await db.update(eventOutbox).set({ status: "sent", sentAt: new Date(), attempts: ev.attempts + 1, lastError: null }).where(eq(eventOutbox.id, ev.id));
+      await db.update(eventOutbox).set({ status: "sent", sentAt: now, attempts, lastError: null, deliveredTo, nextAttemptAt: null }).where(eq(eventOutbox.id, ev.id));
     } else {
       failed++;
-      await db.update(eventOutbox).set({ status: "failed", attempts: ev.attempts + 1, lastError }).where(eq(eventOutbox.id, ev.id));
+      const giveUp = attempts >= OUTBOX_MAX_ATTEMPTS;
+      const delayMin = RETRY_DELAY_MIN[Math.min(attempts - 1, RETRY_DELAY_MIN.length - 1)];
+      await db
+        .update(eventOutbox)
+        .set({ status: giveUp ? "failed" : "pending", attempts, lastError, deliveredTo, nextAttemptAt: giveUp ? null : new Date(now.getTime() + delayMin * 60_000) })
+        .where(eq(eventOutbox.id, ev.id));
     }
   }
   return { sent, failed };
 }
 
+/** 사람이 누르는 '다시 보내기': 포기한 것과 기다리는 것을 모두 지금 보내게 한다. 이미 받은 채널은 건너뛴다 */
 export async function retryFailedEvents(ctx: Ctx, db: Db = defaultDb): Promise<number> {
   requireRole(ctx, ...MANAGER_ROLES);
   const rows = await db
     .update(eventOutbox)
-    .set({ status: "pending" })
-    .where(and(eq(eventOutbox.branchId, ctx.branchId), eq(eventOutbox.status, "failed"), ne(eventOutbox.attempts, 99)))
+    .set({ status: "pending", nextAttemptAt: null })
+    .where(and(eq(eventOutbox.branchId, ctx.branchId), or(eq(eventOutbox.status, "failed"), and(eq(eventOutbox.status, "pending"), isNotNull(eventOutbox.nextAttemptAt)))))
     .returning({ id: eventOutbox.id });
   return rows.length;
 }

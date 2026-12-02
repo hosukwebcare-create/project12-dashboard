@@ -130,10 +130,12 @@ export async function upsertLog(ctx: Ctx, input: LogInput, db: Db = defaultDb): 
   }
   await assertMemberInBranch(ctx, input.memberId, db);
   const now = new Date();
+  // 빈 칸(띄어쓰기뿐)으로 저장한 것은 '안 쓴 것'이다. 빈 글자로 남기면 미작성 집계에서 쓴 것으로 센다
+  const text = input.text.trim() === "" ? null : input.text;
   const fieldSet =
     input.field === "issue"
-      ? { issueText: input.text, issueBy: ctx.userId, issueAt: now }
-      : { resolutionText: input.text, resolutionBy: ctx.userId, resolutionAt: now };
+      ? { issueText: text, issueBy: ctx.userId, issueAt: now }
+      : { resolutionText: text, resolutionBy: ctx.userId, resolutionAt: now };
   const [existing] = await db
     .select({ id: counselLogs.id, issueText: counselLogs.issueText, resolutionText: counselLogs.resolutionText })
     .from(counselLogs)
@@ -146,8 +148,8 @@ export async function upsertLog(ctx: Ctx, input: LogInput, db: Db = defaultDb): 
     .returning({ id: counselLogs.id });
   // 이미 쓴 내용을 덮어쓰면 이전 본문을 감사 로그에 남긴다 (처음 작성은 기록 자체가 이력)
   const beforeText = existing ? (input.field === "issue" ? existing.issueText : existing.resolutionText) : null;
-  if (existing && beforeText !== null && beforeText !== input.text) {
-    await writeAudit(db, ctx, "counsel_log", row.id, "update", { field: input.field, text: beforeText }, { field: input.field, text: input.text });
+  if (existing && beforeText !== null && beforeText !== text) {
+    await writeAudit(db, ctx, "counsel_log", row.id, "update", { field: input.field, text: beforeText }, { field: input.field, text });
   }
   return row.id;
 }
@@ -227,7 +229,9 @@ export async function missingWeeklyCount(ctx: Ctx, weekStart: string, db: Db = d
   const written = await db
     .select({ memberId: counselLogs.memberId })
     .from(counselLogs)
-    .where(and(eq(counselLogs.branchId, ctx.branchId), eq(counselLogs.logType, "weekly"), eq(counselLogs.periodDate, weekStart)));
+    // '이번 주 원장 상담'을 세는 것이므로 원장 칸(정보 및 이슈)에 내용이 있는 것만 쓴 것으로 본다.
+    // 멘토가 해결 내용만 먼저 적었거나 빈 칸으로 저장된 줄은 주간 표에서도 '미작성'으로 보인다
+    .where(and(eq(counselLogs.branchId, ctx.branchId), eq(counselLogs.logType, "weekly"), eq(counselLogs.periodDate, weekStart), sql`btrim(coalesce(${counselLogs.issueText}, '')) <> ''`));
   const done = new Set(written.map((w) => w.memberId));
   return list.filter((m) => !done.has(m.id)).length;
 }

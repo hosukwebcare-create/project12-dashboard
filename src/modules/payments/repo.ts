@@ -1,10 +1,14 @@
-import { and, asc, eq, gte, inArray, lte, sql } from "drizzle-orm";
+import { and, asc, eq, exists, gte, inArray, lt, lte, ne, or, sql } from "drizzle-orm";
 import { db as defaultDb, type Db } from "@/db/client";
-import { feePlans, mealSettlements, memberEnrollments, members, seatPayments, seats, type SeatPaymentStatus } from "@/db/schema";
+import { feePlans, memberEnrollments, members, seatPayments, seats, type SeatPaymentStatus } from "@/db/schema";
 import { writeAudit } from "@/lib/audit";
 import { MANAGER_ROLES, requireRole, type Ctx } from "@/lib/auth/ctx";
 import { NotFoundError, ValidationError } from "@/lib/errors";
+import { isRealDate } from "@/lib/rules/import-parsers";
 import { addDays, toDateKey } from "@/lib/rules/week";
+import { mealDues } from "@/modules/meals/repo";
+
+export { parseWon } from "@/lib/rules/money";
 
 /**
  * 좌석 이용료 결제.
@@ -35,9 +39,17 @@ export async function upsertFeePlan(ctx: Ctx, input: FeePlanInput, db: Db = defa
   for (const [label, v] of [["학생 요금", input.studentPrice], ["성인 요금", input.adultPrice]] as const) {
     if (!Number.isInteger(v) || v < 0) throw new ValidationError(`${label}은 0 이상 정수로 입력하세요`);
   }
+  if (!Number.isInteger(input.sort)) throw new ValidationError("순서는 숫자로 입력하세요");
+  const [dup] = await db
+    .select({ id: feePlans.id })
+    .from(feePlans)
+    .where(and(eq(feePlans.branchId, ctx.branchId), eq(feePlans.name, name), input.id ? ne(feePlans.id, input.id) : undefined))
+    .limit(1);
+  if (dup) throw new ValidationError(`같은 이름의 등급(${name})이 이미 있습니다`);
   const vals = { name, studentPrice: input.studentPrice, adultPrice: input.adultPrice, sort: input.sort, active: input.active };
   if (input.id) {
-    await db.update(feePlans).set(vals).where(and(eq(feePlans.id, input.id), eq(feePlans.branchId, ctx.branchId)));
+    const updated = await db.update(feePlans).set(vals).where(and(eq(feePlans.id, input.id), eq(feePlans.branchId, ctx.branchId))).returning({ id: feePlans.id });
+    if (updated.length === 0) throw new NotFoundError("요금 등급을 찾을 수 없습니다. 화면을 새로 고쳐 확인하세요");
     return input.id;
   }
   const [row] = await db.insert(feePlans).values({ ...vals, branchId: ctx.branchId }).returning({ id: feePlans.id });
@@ -94,15 +106,41 @@ export type PaymentRow = {
   note: string | null;
 };
 
+/** 기본 목록이 보여 주는 범위: 오늘 앞뒤로 이 날수 안에 시작한 등록기간 */
+export const PAYMENT_WINDOW_DAYS = 45;
+
 /**
  * 등록기간을 기준으로 결제 대상을 만든다. 저장된 결제 건이 있으면 그것을, 없으면
  * 요금표로 계산한 초안을 돌려준다. 초안은 저장하기 전까지 DB에 남지 않는다.
+ *
+ * 기본 목록에 들어가는 등록기간:
+ *  - 오늘 앞뒤 45일 안에 시작한 것
+ *  - 그보다 먼저 시작했지만 아직 진행 중인 것 (석 달 등록처럼 긴 기간)
+ *  - 미납(예정)으로 저장해 둔 것 — 받을 때까지 날짜와 무관하게 남는다
+ * 예전에는 첫 번째만 봐서, 미납 건이 45일을 넘기면 목록과 미납 합계에서 조용히 사라졌다.
+ * all 을 주면 지난 등록기간까지 전부, from/to 를 주면 시작일이 그 범위인 것만 돌려준다.
  */
-export async function paymentTargets(ctx: Ctx, opts: { from?: string; to?: string } = {}, db: Db = defaultDb): Promise<PaymentRow[]> {
+export async function paymentTargets(ctx: Ctx, opts: { from?: string; to?: string; today?: string; all?: boolean } = {}, db: Db = defaultDb): Promise<PaymentRow[]> {
   requireRole(ctx, ...MANAGER_ROLES);
-  const today = toDateKey(new Date());
-  const from = opts.from ?? toDateKey(addDays(today, -45));
-  const to = opts.to ?? toDateKey(addDays(today, 45));
+  const today = opts.today ?? toDateKey(new Date());
+  const from = opts.from ?? toDateKey(addDays(today, -PAYMENT_WINDOW_DAYS));
+  const to = opts.to ?? toDateKey(addDays(today, PAYMENT_WINDOW_DAYS));
+  const inWindow = and(gte(memberEnrollments.startDate, from), lte(memberEnrollments.startDate, to));
+  const explicitRange = opts.from !== undefined || opts.to !== undefined;
+  const scope = opts.all
+    ? undefined
+    : explicitRange
+      ? inWindow
+      : or(
+          inWindow,
+          and(lt(memberEnrollments.startDate, from), gte(memberEnrollments.endDate, today)),
+          exists(
+            db
+              .select({ one: sql`1` })
+              .from(seatPayments)
+              .where(and(eq(seatPayments.enrollmentId, memberEnrollments.id), eq(seatPayments.status, "pending"))),
+          ),
+        );
 
   const rows = await db
     .select({
@@ -118,8 +156,8 @@ export async function paymentTargets(ctx: Ctx, opts: { from?: string; to?: strin
     .from(memberEnrollments)
     .innerJoin(members, eq(members.id, memberEnrollments.memberId))
     .leftJoin(seats, eq(seats.id, members.seatId))
-    .where(and(eq(members.branchId, ctx.branchId), gte(memberEnrollments.startDate, from), lte(memberEnrollments.startDate, to)))
-    .orderBy(asc(memberEnrollments.startDate), asc(seats.seatNo));
+    .where(and(eq(members.branchId, ctx.branchId), scope))
+    .orderBy(asc(memberEnrollments.startDate), asc(seats.seatNo), asc(members.name));
   if (!rows.length) return [];
 
   const [plans, saved] = await Promise.all([
@@ -189,18 +227,44 @@ export type PaymentInput = {
   note?: string | null;
 };
 
-export async function saveSeatPayment(ctx: Ctx, input: PaymentInput, db: Db = defaultDb): Promise<string> {
+/**
+ * 결제 건을 저장한다. 상태는 고른 값과 결제일로 정한다:
+ *  - 종료를 고르면 종료.
+ *  - 완료를 고르고 결제일을 비우면 오늘 받은 것으로 본다. (예전에는 말없이 '예정'으로 남았다)
+ *  - 완료였던 건을 예정으로 되돌리면 결제일·결제액을 지운다. (예전에는 결제일이 남아 다시 '완료'가 됐다)
+ *  - 그 밖에는 결제일이 있으면 완료, 없으면 예정. 결제액을 비우면 청구액을 그대로 받은 것으로 본다.
+ */
+export async function saveSeatPayment(ctx: Ctx, input: PaymentInput, db: Db = defaultDb, today: string = toDateKey(new Date())): Promise<string> {
   requireRole(ctx, ...MANAGER_ROLES);
   const base = Number(input.baseAmount);
   const discount = Number(input.discount);
-  if (!Number.isFinite(base) || base < 0) throw new ValidationError("금액을 확인하세요");
-  if (!Number.isFinite(discount) || discount < 0) throw new ValidationError("할인 금액을 확인하세요");
+  if (!Number.isInteger(base) || base < 0) throw new ValidationError("금액은 0 이상의 숫자로 입력하세요 (예: 510000)");
+  if (!Number.isInteger(discount) || discount < 0) throw new ValidationError("할인 금액은 0 이상의 숫자로 입력하세요");
   if (discount > base) throw new ValidationError("할인이 금액보다 큽니다");
+  if (input.paidAt && !isRealDate(input.paidAt)) throw new ValidationError("결제일이 올바르지 않습니다 (YYYY-MM-DD)");
+  if (input.paidAmount !== null && input.paidAmount !== undefined && (!Number.isInteger(input.paidAmount) || input.paidAmount < 0)) throw new ValidationError("결제액은 0 이상의 숫자로 입력하세요");
+  if (!isRealDate(input.periodStart) || !isRealDate(input.periodEnd)) throw new ValidationError("등록기간이 올바르지 않습니다. 화면을 새로 고친 뒤 다시 시도하세요");
   const amount = base - discount;
-  // 결제일을 넣으면 완료로 본다. 결제액을 안 적었으면 청구액을 그대로 받은 것으로
-  const paidAt = input.paidAt || null;
-  const status: SeatPaymentStatus = input.status === "closed" ? "closed" : paidAt ? "paid" : "pending";
-  const paidAmount = paidAt ? (input.paidAmount ?? amount) : (input.paidAmount ?? null);
+
+  // 저장돼 있던 상태를 알아야 '완료 → 예정' 되돌리기를 구분할 수 있다
+  const [existing] = input.id
+    ? await db.select().from(seatPayments).where(and(eq(seatPayments.id, input.id), eq(seatPayments.branchId, ctx.branchId))).limit(1)
+    : await db.select().from(seatPayments).where(and(eq(seatPayments.enrollmentId, input.enrollmentId), eq(seatPayments.branchId, ctx.branchId))).limit(1);
+  if (input.id && !existing) throw new NotFoundError("결제 건을 찾을 수 없습니다. 화면을 새로 고쳐 확인하세요");
+
+  let paidAt = input.paidAt || null;
+  let paidAmount = input.paidAmount ?? null;
+  let status: SeatPaymentStatus;
+  if (input.status === "closed") status = "closed";
+  else if (input.status === "pending" && existing?.status === "paid") {
+    status = "pending";
+    paidAt = null;
+    paidAmount = null;
+  } else {
+    if (input.status === "paid" && !paidAt) paidAt = today;
+    status = paidAt ? "paid" : "pending";
+  }
+  if (paidAt && paidAmount === null) paidAmount = amount;
 
   const vals = {
     periodStart: input.periodStart,
@@ -217,7 +281,7 @@ export async function saveSeatPayment(ctx: Ctx, input: PaymentInput, db: Db = de
 
   if (input.id) {
     await db.update(seatPayments).set(vals).where(and(eq(seatPayments.id, input.id), eq(seatPayments.branchId, ctx.branchId)));
-    await writeAudit(db, ctx, "seat_payment", input.id, "update", null, { amount, status, paidAt });
+    await writeAudit(db, ctx, "seat_payment", input.id, "update", { amount: existing.amount, status: existing.status, paidAt: existing.paidAt }, { amount, status, paidAt });
     return input.id;
   }
   // 등록 기간과 회원이 이 지점 것이고 서로 맞는지. member_enrollments 에는 지점 열이 없어 RLS 가 막아 주지 않는다
@@ -249,22 +313,17 @@ export type PaymentSummary = {
 /** 홈 화면에서 "지금 받아야 할 돈"을 좌석·식사 합쳐 한 줄로 */
 export async function paymentSummary(ctx: Ctx, today = toDateKey(new Date()), db: Db = defaultDb): Promise<PaymentSummary> {
   requireRole(ctx, ...MANAGER_ROLES);
-  const targets = await paymentTargets(ctx, {}, db);
+  const targets = await paymentTargets(ctx, { today }, db);
   const openSeat = targets.filter((t) => t.status === "pending");
   const seatAmount = openSeat.reduce((a, t) => a + t.amount, 0);
 
-  // 식사는 이미 월 정산에 미수가 있다
-  const meals = await db
-    .select({ amount: mealSettlements.amount, paidAmount: mealSettlements.paidAmount })
-    .from(mealSettlements)
-    .where(and(eq(mealSettlements.branchId, ctx.branchId), sql`${mealSettlements.yearMonth} <= ${today.slice(0, 7)}`));
-  const mealOpen = meals.map((m) => m.amount - (m.paidAmount ?? 0)).filter((v) => v > 0);
-  const mealAmount = mealOpen.reduce((a, b) => a + b, 0);
+  // 식사비는 주문에서 바로 계산한다 (정산 화면을 열지 않아도 지금 주문·취소가 반영된다)
+  const meal = await mealDues(ctx, today.slice(0, 7), db);
 
   return {
     seat: { pending: openSeat.length, amount: seatAmount },
-    meal: { pending: mealOpen.length, amount: mealAmount },
-    total: seatAmount + mealAmount,
+    meal,
+    total: seatAmount + meal.amount,
     unpriced: openSeat.filter((t) => t.amount === 0).length,
   };
 }

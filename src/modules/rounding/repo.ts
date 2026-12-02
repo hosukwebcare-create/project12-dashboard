@@ -1,11 +1,11 @@
 import { and, asc, count, eq, inArray, isNull, like, or, sql } from "drizzle-orm";
 import { db as defaultDb, type Db, type Tx } from "@/db/client";
-import { checks, issues, members, penaltyRules, roundingSessions, seats, users, type Grade } from "@/db/schema";
+import { checks, issues, memberEnrollments, members, penaltyRules, roundingSessions, seats, users, type Grade } from "@/db/schema";
 import { requireRole, type Ctx, type Role } from "@/lib/auth/ctx";
 import { writeAudit } from "@/lib/audit";
 import { NotFoundError, ValidationError } from "@/lib/errors";
 import { pointsFor } from "@/lib/rules/penalty";
-import { ATTENDANCE_KEY, autoAttendanceCell, canFillRest, carryForwardGrade, cellKey, dayColumns, deriveAttendance, isAutoAttendance, nextRoundNo, ROUND_KEY, type DayCell, type DayColumn } from "@/lib/rules/rounding";
+import { ATTENDANCE_KEY, autoAttendanceCell, canFillRest, carryForwardGrade, cellKey, dayColumns, deriveAttendance, isAutoAttendance, nextRoundNo, ROUND_KEY, rosterKeyOf, type DayCell, type DayColumn } from "@/lib/rules/rounding";
 import { toDateKey, todayKey, weekDays, weekStart } from "@/lib/rules/week";
 import { createIssue } from "@/modules/issues/repo";
 import { enqueueEvent, HIGH_PENALTY_THRESHOLD } from "@/modules/outbox/repo";
@@ -107,7 +107,41 @@ async function findSession(ctx: Ctx, sessionId: string, db: Db | Tx) {
   return s;
 }
 
-/** 등록 회원 × 특정 (date, itemKey, roundNo) 체크 상태 */
+/**
+ * 그 날짜의 표에 나오는 사람. 오늘(과 앞날)은 등록 회원이다. 지난 날짜는 거기에 그날 기록이 있는 사람을 더한다 —
+ * 그 뒤 퇴원한 회원의 줄이 사라지면 그날 적은 벌점·출석이 표에서 안 보인다.
+ */
+function rosterWhere(ctx: Ctx, date: string) {
+  const enrolled = eq(members.status, "enrolled");
+  if (date >= todayKey()) return and(eq(members.branchId, ctx.branchId), enrolled);
+  return and(eq(members.branchId, ctx.branchId), or(enrolled, sql`exists (select 1 from "checks" c2 where c2."member_id" = ${members.id} and c2."date" = ${date})`));
+}
+
+/**
+ * 한꺼번에 a 로 채워도 되는 사람. 오늘은 표의 모두다. 지난 날짜는 그날 자리에 있을 수 있었던 사람만 —
+ * 그날 기록이 하나라도 있거나, 등록기간이 그날을 덮거나, 등록기간을 모르는 사람. 그날 뒤에 등록한 회원에게
+ * 지난 날짜의 a·출석이 생기면 현황판의 출석 합계가 틀어진다.
+ */
+async function bulkEligible(ctx: Ctx, tx: Tx, date: string, memberIds: string[]): Promise<Set<string>> {
+  if (date >= todayKey() || memberIds.length === 0) return new Set(memberIds);
+  const rows = await tx
+    .select({ id: members.id })
+    .from(members)
+    .where(
+      and(
+        eq(members.branchId, ctx.branchId),
+        inArray(members.id, memberIds),
+        sql`(
+          exists (select 1 from "checks" c2 where c2."member_id" = ${members.id} and c2."date" = ${date})
+          or not exists (select 1 from ${memberEnrollments} where ${memberEnrollments.memberId} = ${members.id})
+          or exists (select 1 from ${memberEnrollments} where ${memberEnrollments.memberId} = ${members.id} and ${memberEnrollments.startDate} <= ${date} and ${memberEnrollments.endDate} >= ${date})
+        )`,
+      ),
+    );
+  return new Set(rows.map((r) => r.id));
+}
+
+/** 표에 나오는 회원 × 특정 (date, itemKey, roundNo) 체크 상태 */
 export async function sheetRows(ctx: Ctx, date: string, itemKey: string, roundNo: number, db: Db | Tx = defaultDb): Promise<SheetRow[]> {
   const rows = await db
     .select({
@@ -132,7 +166,7 @@ export async function sheetRows(ctx: Ctx, date: string, itemKey: string, roundNo
       checks,
       and(eq(checks.memberId, members.id), eq(checks.date, date), eq(checks.itemKey, itemKey), eq(checks.roundNo, roundNo)),
     )
-    .where(and(eq(members.branchId, ctx.branchId), eq(members.status, "enrolled")))
+    .where(rosterWhere(ctx, date))
     .orderBy(sql`${seats.seatNo} asc nulls last`, asc(members.name));
   const priorConds = [eq(checks.branchId, ctx.branchId), eq(checks.date, date), eq(checks.grade, "p")];
   if (itemKey === "round") priorConds.push(sql`${checks.itemKey} = 'round' and ${checks.roundNo} < ${roundNo}`);
@@ -383,10 +417,15 @@ export async function copyPreviousRound(ctx: Ctx, date: string, roundNo: number,
     const patch: CellPatch = {};
     if (!targets.length) return patch;
     const values = targets.map((r) => ({ branchId: ctx.branchId, memberId: r.memberId, seatNoSnapshot: r.seatNo, date, itemKey: ROUND_KEY, roundNo, sessionId: session.id, grade: carryForwardGrade(prevBy.get(r.memberId)!), points: 0, createdBy: ctx.userId }));
-    await tx.insert(checks).values(values).onConflictDoNothing({ target: [checks.memberId, checks.date, checks.itemKey, checks.roundNo] });
-    for (const v of values) patch[cellKey(v.memberId, ROUND_KEY, roundNo)] = { grade: v.grade, points: 0, penaltyRuleId: null, note: null, isIssue: false, auto: false };
-    Object.assign(patch, await syncAttendance(ctx, tx, date, values.map((v) => v.memberId)));
-    await writeAudit(tx, ctx, "check", session.id, "create", null, { bulk: "copy_previous_round", date, roundNo, count: values.length });
+    // 실제로 들어간 칸만 화면에 돌려준다. 그사이 다른 기기가 적은 칸은 건드리지 않았으니 가져온 값으로 칠하면 안 된다
+    const inserted = await tx
+      .insert(checks)
+      .values(values)
+      .onConflictDoNothing({ target: [checks.memberId, checks.date, checks.itemKey, checks.roundNo] })
+      .returning({ memberId: checks.memberId, grade: checks.grade });
+    for (const v of inserted) patch[cellKey(v.memberId, ROUND_KEY, roundNo)] = { grade: v.grade, points: 0, penaltyRuleId: null, note: null, isIssue: false, auto: false };
+    Object.assign(patch, await syncAttendance(ctx, tx, date, inserted.map((v) => v.memberId)));
+    await writeAudit(tx, ctx, "check", session.id, "create", null, { bulk: "copy_previous_round", date, roundNo, count: inserted.length });
     return patch;
   });
 }
@@ -405,7 +444,8 @@ export async function fillRemaining(ctx: Ctx, date: string, itemKey: string, db:
     const rows = await sheetRows(ctx, date, itemKey, 0, tx);
     // 아무도 보지 않고 모두 a 가 되지 않게, 한 칸이라도 적은 뒤에만 채운다(예외 먼저, 나머지 한 번에)
     if (rows.length && !rows.some((r) => r.checkId)) throw new ValidationError("먼저 한 칸 이상 적은 뒤에 나머지를 채울 수 있습니다");
-    const missing = rows.filter((r) => !r.checkId);
+    const eligible = await bulkEligible(ctx, tx, date, rows.filter((r) => !r.checkId).map((r) => r.memberId));
+    const missing = rows.filter((r) => !r.checkId && eligible.has(r.memberId));
     const patch: CellPatch = {};
     if (!missing.length) return patch;
     // 실제로 들어간 칸만 돌려준다. 그사이 다른 기기가 적은 칸은 건드리지 않았으니 화면도 칠하지 않는다
@@ -436,25 +476,32 @@ export async function completeRound(ctx: Ctx, date: string, roundNo: number, db:
 
 async function completeSessionTx(ctx: Ctx, tx: Tx, session: typeof roundingSessions.$inferSelect): Promise<{ summary: SessionSummary; patch: CellPatch }> {
   const rows = await sheetRows(ctx, session.date, ROUND_KEY, session.roundNo, tx);
-  const missing = rows.filter((r) => !r.checkId);
+  const eligible = await bulkEligible(ctx, tx, session.date, rows.filter((r) => !r.checkId).map((r) => r.memberId));
+  const missing = rows.filter((r) => !r.checkId && eligible.has(r.memberId));
   const patch: CellPatch = {};
   if (missing.length) {
-    await tx.insert(checks).values(
-      missing.map((r) => ({
-        branchId: ctx.branchId,
-        memberId: r.memberId,
-        seatNoSnapshot: r.seatNo,
-        date: session.date,
-        itemKey: ROUND_KEY,
-        roundNo: session.roundNo,
-        sessionId: session.id,
-        grade: "a" as const,
-        points: 0,
-        createdBy: ctx.userId,
-      })),
-    );
-    for (const r of missing) patch[cellKey(r.memberId, ROUND_KEY, session.roundNo)] = { grade: "a", points: 0, penaltyRuleId: null, note: null, isIssue: false, auto: false };
-    Object.assign(patch, await syncAttendance(ctx, tx, session.date, missing.map((r) => r.memberId)));
+    // 읽고 넣는 사이에 다른 태블릿이 같은 칸을 적었을 수 있다. 충돌하면 그 칸은 건드리지 않고(먼저 적은 값이 남는다)
+    // 실제로 채운 칸만 돌려준다 — 충돌을 오류로 두면 '회차 완료'가 통째로 실패한다
+    const inserted = await tx
+      .insert(checks)
+      .values(
+        missing.map((r) => ({
+          branchId: ctx.branchId,
+          memberId: r.memberId,
+          seatNoSnapshot: r.seatNo,
+          date: session.date,
+          itemKey: ROUND_KEY,
+          roundNo: session.roundNo,
+          sessionId: session.id,
+          grade: "a" as const,
+          points: 0,
+          createdBy: ctx.userId,
+        })),
+      )
+      .onConflictDoNothing({ target: [checks.memberId, checks.date, checks.itemKey, checks.roundNo] })
+      .returning({ memberId: checks.memberId });
+    for (const r of inserted) patch[cellKey(r.memberId, ROUND_KEY, session.roundNo)] = { grade: "a", points: 0, penaltyRuleId: null, note: null, isIssue: false, auto: false };
+    Object.assign(patch, await syncAttendance(ctx, tx, session.date, inserted.map((r) => r.memberId)));
   }
   await tx.update(roundingSessions).set({ completedAt: new Date() }).where(eq(roundingSessions.id, session.id));
   const final = await sheetRows(ctx, session.date, ROUND_KEY, session.roundNo, tx);
@@ -486,6 +533,8 @@ export type DaySheet = {
   rules: { id: string; name: string; points: number }[];
   /** 완료한 회차 번호 */
   completedRounds: number[];
+  /** 명단 지문 (rosterKeyOf). 열어 둔 화면이 명단 변경을 알아채는 데 쓴다 */
+  rosterKey: string;
 };
 
 /**
@@ -502,7 +551,7 @@ export async function daySheet(ctx: Ctx, date: string, db: Db = defaultDb): Prom
       .select({ memberId: members.id, seatNo: seats.seatNo, zone: seats.zone, name: members.name, fieldNote: members.fieldNote, focusCare: members.focusCare })
       .from(members)
       .leftJoin(seats, eq(seats.id, members.seatId))
-      .where(and(eq(members.branchId, ctx.branchId), eq(members.status, "enrolled")))
+      .where(rosterWhere(ctx, date))
       .orderBy(sql`${seats.seatNo} asc nulls last`, asc(members.name)),
     readDay(ctx, date, db),
   ]);
@@ -513,6 +562,7 @@ export async function daySheet(ctx: Ctx, date: string, db: Db = defaultDb): Prom
     cells: day.cells,
     rules: rules.map((r) => ({ id: r.id, name: r.name, points: r.points })),
     completedRounds: day.completedRounds,
+    rosterKey: rosterKeyOf(memberRows),
   };
 }
 
@@ -543,10 +593,14 @@ async function readDay(ctx: Ctx, date: string, db: Db) {
  * 하루 표의 칸과 완료 회차만 다시 읽는다. 여러 기기(태블릿 둘, PC 하나)가 같은 표를 적을 때
  * 화면이 서로의 입력을 따라가도록 표가 30초마다 부른다.
  */
-export async function dayCells(ctx: Ctx, date: string, db: Db = defaultDb): Promise<{ cells: Record<string, DayCell>; completedRounds: number[] }> {
+export async function dayCells(ctx: Ctx, date: string, db: Db = defaultDb): Promise<{ cells: Record<string, DayCell>; completedRounds: number[]; today: string; rosterKey: string }> {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) throw new ValidationError("날짜 형식 오류");
-  const { cells, completedRounds } = await readDay(ctx, date, db);
-  return { cells, completedRounds };
+  const [{ cells, completedRounds }, roster] = await Promise.all([
+    readDay(ctx, date, db),
+    db.select({ memberId: members.id, seatNo: seats.seatNo }).from(members).leftJoin(seats, eq(seats.id, members.seatId)).where(rosterWhere(ctx, date)),
+  ]);
+  // today: 밤새 열어 둔 '오늘' 표가 날짜가 바뀐 것을 알아채 어제 표에 계속 적지 않게 한다
+  return { cells, completedRounds, today: todayKey(), rosterKey: rosterKeyOf(roster) };
 }
 
 export type MemberWeek = {

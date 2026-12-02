@@ -5,7 +5,7 @@ import { eventOutbox } from "@/db/schema";
 import { ForbiddenError, ValidationError } from "@/lib/errors";
 import { createIssue } from "@/modules/issues/repo";
 import { createMember } from "@/modules/members/repo";
-import { dispatchOutbox, listWebhookEndpoints, upsertWebhookEndpoint } from "@/modules/outbox/repo";
+import { dispatchOutbox, listWebhookEndpoints, retryFailedEvents, upsertWebhookEndpoint } from "@/modules/outbox/repo";
 import { completeSession, startSession, upsertCheck } from "@/modules/rounding/repo";
 import { seedTwoBranches } from "./helpers";
 import { resetDb } from "./setup";
@@ -104,14 +104,48 @@ describe("메신저 웹훅 아웃박스", () => {
     expect(await db.select().from(eventOutbox)).toEqual([]);
   });
 
-  it("전송 실패는 failed 로 남고 재시도 횟수가 오른다", async () => {
+  it("전송 실패는 간격을 두고 스스로 다시 보내고, 5번 실패하면 failed 로 남는다", async () => {
     const t = await seedTwoBranches();
     await upsertWebhookEndpoint(t.mgrCtx1, { name: "x", url: "https://hooks.example/bad", events: ["issue.created"], active: true });
     await createIssue(t.asstCtx1, { memberId: null, title: "x", body: null, severity: "low", source: "manual" });
-    const r = await dispatchOutbox(async () => ({ ok: false, status: 500 }), 10);
-    expect(r).toEqual({ sent: 0, failed: 1 });
-    const [row] = await db.select().from(eventOutbox);
-    expect(row).toMatchObject({ status: "failed", attempts: 1 });
+    const fail = async () => ({ ok: false, status: 500 });
+    const t0 = new Date("2026-12-02T10:00:00+09:00");
+    expect(await dispatchOutbox(fail, 10, db, t0)).toEqual({ sent: 0, failed: 1 });
+    let [row] = await db.select().from(eventOutbox);
+    expect(row).toMatchObject({ status: "pending", attempts: 1, lastError: "x: HTTP 500" });
+    expect(row.nextAttemptAt!.getTime()).toBe(t0.getTime() + 60_000);
+    // 아직 때가 안 됐으면 보내지 않는다
+    expect(await dispatchOutbox(fail, 10, db, new Date(t0.getTime() + 30_000))).toEqual({ sent: 0, failed: 0 });
+    // 때가 되면 다시 보내고, 되면 sent
+    let at = t0.getTime();
+    for (let i = 0; i < 4; i++) {
+      at += 24 * 3600_000;
+      await dispatchOutbox(fail, 10, db, new Date(at));
+    }
+    [row] = await db.select().from(eventOutbox);
+    expect(row).toMatchObject({ status: "failed", attempts: 5 });
+    // 사람이 '다시 보내기'를 누르면 한 번 더 간다
+    expect(await retryFailedEvents(t.mgrCtx1)).toBe(1);
+    expect(await dispatchOutbox(async () => ({ ok: true, status: 200 }), 10, db, new Date(at))).toEqual({ sent: 1, failed: 0 });
+  });
+
+  it("두 채널 중 하나만 실패하면, 다시 보낼 때 이미 받은 채널에는 또 보내지 않는다", async () => {
+    const t = await seedTwoBranches();
+    await upsertWebhookEndpoint(t.mgrCtx1, { name: "잘됨", url: "https://hooks.example/ok", events: ["issue.created"], active: true });
+    await upsertWebhookEndpoint(t.mgrCtx1, { name: "안됨", url: "https://hooks.example/bad", events: ["issue.created"], active: true });
+    await createIssue(t.asstCtx1, { memberId: null, title: "x", body: null, severity: "low", source: "manual" });
+    const calls: string[] = [];
+    let badWorks = false;
+    const sender = async (url: string) => {
+      calls.push(url);
+      return { ok: url.endsWith("/ok") || badWorks, status: 200 };
+    };
+    const t0 = new Date("2026-12-02T10:00:00+09:00");
+    expect(await dispatchOutbox(sender, 10, db, t0)).toEqual({ sent: 0, failed: 1 });
+    badWorks = true;
+    expect(await dispatchOutbox(sender, 10, db, new Date(t0.getTime() + 3600_000))).toEqual({ sent: 1, failed: 0 });
+    expect(calls.filter((u) => u.endsWith("/ok"))).toHaveLength(1);
+    expect(calls.filter((u) => u.endsWith("/bad"))).toHaveLength(2);
   });
 
   it("SSRF: 로컬·메타데이터·사설망 주소의 웹훅은 저장할 수 없고, 저장된 URL 은 정규화된다", async () => {

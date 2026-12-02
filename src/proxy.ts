@@ -4,7 +4,8 @@ import { clientIp } from "@/lib/client-ip";
 import { hitRateLimit, PUBLIC_RATE_RULES } from "@/lib/rate-limit";
 
 /** 로그인 없이 접근 가능한 경로 */
-const PUBLIC_PREFIXES = ["/login", "/setup", "/board/", "/api/board/", "/api/integrations/", "/api/jobs/", "/api/health"];
+// manifest: 홈 화면 설치 정보. 로그인 전에도 브라우저가 읽을 수 있어야 한다(이름과 아이콘뿐이다)
+const PUBLIC_PREFIXES = ["/login", "/setup", "/board/", "/api/board/", "/api/integrations/", "/api/jobs/", "/api/health", "/manifest.webmanifest"];
 
 export async function proxy(req: NextRequest) {
   const { pathname } = req.nextUrl;

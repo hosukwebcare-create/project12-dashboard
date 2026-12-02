@@ -4,15 +4,40 @@
     {
       "name": "byeolha-dev",
       "runtimeExecutable": "pnpm",
-      "runtimeArgs": ["dev"],
+      "runtimeArgs": [
+        "dev"
+      ],
       "port": 3000,
       "autoPort": true
     },
     {
       "name": "byeolha-testdb",
       "runtimeExecutable": "env",
-      "runtimeArgs": ["DATABASE_URL=postgres://localhost:5432/byeolha_test", "pnpm", "exec", "next", "dev", "-p", "3210"],
+      "runtimeArgs": [
+        "DATABASE_URL=postgres://localhost:5432/byeolha_test",
+        "pnpm",
+        "exec",
+        "next",
+        "dev",
+        "-p",
+        "3210"
+      ],
       "port": 3210
+    },
+    {
+      "name": "byeolha-emptydb",
+      "runtimeExecutable": "env",
+      "runtimeArgs": [
+        "DATABASE_URL=postgres://byeolha_app:byeolha_app@localhost:5432/byeolha_e2e",
+        "SESSION_SECRET=empty-sweep-secret-empty-sweep-secret-1234",
+        "pnpm",
+        "exec",
+        "next",
+        "dev",
+        "-p",
+        "3230"
+      ],
+      "port": 3230
     }
   ]
 }

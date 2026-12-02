@@ -23,9 +23,7 @@ async function RoundingPage({ searchParams }: { searchParams: Promise<{ date?: s
   const today = todayKey();
   const date = sp.date && /^\d{4}-\d{2}-\d{2}$/.test(sp.date) ? sp.date : today;
   const sheet = await daySheet(ctx, date);
-  const done = sheet.completedRounds.length;
-  // 시트에서 가져온 날은 설정보다 회차가 많을 수 있다(R12 등) — 표에 있는 회차 수로 센다
-  const rounds = sheet.columns.filter((c) => c.kind === "round").length;
+  // 완료 회차 수는 표(DaySheet)가 직접 보여 준다 — 여기서 그리면 회차를 완료해도 새로 고칠 때까지 숫자가 그대로다
   // 앞으로의 날짜는 아직 돌지 않았으니 적지 않는다(잘못 넘겨 적으면 그날 완료·출석이 미리 생긴다)
   const future = date > today;
   const canEdit = ctx.role !== "mentor" && !future;
@@ -38,7 +36,7 @@ async function RoundingPage({ searchParams }: { searchParams: Promise<{ date?: s
     <div>
       <PageHeader
         title="라운딩"
-        description={`${ctx.branchName} · ${fmtShortDate(date)} · 완료 ${done}/${rounds}회차 · 여기 적은 것이 매장 모니터에 1분 안에 그대로 보입니다`}
+        description={`${ctx.branchName} · ${fmtShortDate(date)} · 여기 적은 것이 매장 모니터에 1분 안에 그대로 보입니다`}
         actions={
           <>
             <div className="flex items-center gap-1">
@@ -89,6 +87,7 @@ async function RoundingPage({ searchParams }: { searchParams: Promise<{ date?: s
         completeAction={completeRoundAction}
         fillRestAction={fillRemainingAction}
         refreshAction={dayCellsAction}
+        rosterKey={sheet.rosterKey}
       />
     </div>
   );

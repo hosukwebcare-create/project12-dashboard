@@ -4,11 +4,11 @@ import { revalidatePath } from "next/cache";
 import type { HandoverKind } from "@/db/schema";
 import { toMessage, type ActionState } from "@/lib/action-utils";
 import { getCtx } from "@/lib/auth/ctx";
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls, withQuietActionRls } from "@/lib/rls";
 import { addComment, deleteNote, markAllRead, markRead, setRequestDone, upsertNote } from "./repo";
 
 export async function upsertNoteAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await upsertNote(ctx, {
@@ -27,7 +27,7 @@ export async function upsertNoteAction(_p: ActionState, fd: FormData): Promise<A
 }
 
 export async function deleteNoteAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await deleteNote(ctx, String(fd.get("id") ?? ""));
@@ -40,7 +40,7 @@ export async function deleteNoteAction(_p: ActionState, fd: FormData): Promise<A
 }
 
 export async function addCommentAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await addComment(ctx, String(fd.get("noteId") ?? ""), String(fd.get("body") ?? ""));
@@ -53,7 +53,7 @@ export async function addCommentAction(_p: ActionState, fd: FormData): Promise<A
 }
 
 export async function markReadAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       await markRead(ctx, [String(fd.get("id") ?? "")]);
@@ -66,19 +66,25 @@ export async function markReadAction(_p: ActionState, fd: FormData): Promise<Act
 }
 
 export async function markAllReadAction(): Promise<void> {
-  return withRequestRls(async () => {
-    const ctx = await getCtx();
-    await markAllRead(ctx);
-    revalidatePath("/handover");
-  });
+  return withQuietActionRls(
+    async () => {
+      const ctx = await getCtx();
+      await markAllRead(ctx);
+    },
+    () => revalidatePath("/handover"),
+  );
 }
 
 /** '해 주세요'를 했어요 / 되돌리기 */
 export async function setRequestDoneAction(fd: FormData): Promise<void> {
-  return withRequestRls(async () => {
-    const ctx = await getCtx();
-    await setRequestDone(ctx, String(fd.get("id") ?? ""), fd.get("done") === "1");
-    revalidatePath("/handover");
-    revalidatePath("/");
-  });
+  return withQuietActionRls(
+    async () => {
+      const ctx = await getCtx();
+      await setRequestDone(ctx, String(fd.get("id") ?? ""), fd.get("done") === "1");
+    },
+    () => {
+      revalidatePath("/handover");
+      revalidatePath("/");
+    },
+  );
 }

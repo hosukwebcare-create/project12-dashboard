@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { ForbiddenError, NotFoundError } from "@/lib/errors";
-import { addComment, getLog, upsertLog, weeklyGrid } from "@/modules/counsel/repo";
+import { addComment, getLog, missingWeeklyCount, upsertLog, weeklyGrid } from "@/modules/counsel/repo";
 import { createMember } from "@/modules/members/repo";
 import { listNotifications } from "@/modules/notifications/repo";
 import { seedTwoBranches } from "./helpers";
@@ -117,3 +117,23 @@ describe("집중관리일지 · 조회 보조", () => {
     expect(await findLogId(t.mgrCtx2, t.memberId, "weekly", WEEK)).toBeNull();
   });
 });
+
+describe("상담일지 미작성 집계", () => {
+  beforeEach(resetDb);
+
+  it("멘토가 먼저 쓰거나 원장이 빈 칸으로 저장한 것은 '원장 상담 작성'으로 세지 않는다 — 주간 표의 '미작성'과 같은 수가 나온다", async () => {
+    const t = await seedWithMember();
+    expect(await missingWeeklyCount(t.mgrCtx1, WEEK)).toBe(1);
+    // 멘토가 해결 내용을 먼저 적었다: 원장 칸은 여전히 비어 있다
+    await upsertLog(t.mentorCtx1, { memberId: t.memberId, logType: "weekly", periodDate: WEEK, field: "resolution", text: "기출 과제 부여" });
+    expect(await missingWeeklyCount(t.mgrCtx1, WEEK)).toBe(1);
+    // 원장이 빈 칸(띄어쓰기뿐)으로 저장했다
+    await upsertLog(t.mgrCtx1, { memberId: t.memberId, logType: "weekly", periodDate: WEEK, field: "issue", text: "   " });
+    expect(await missingWeeklyCount(t.mgrCtx1, WEEK)).toBe(1);
+    expect((await weeklyGrid(t.mgrCtx1, [WEEK])).cells[`${t.memberId}|${WEEK}`].issueText).toBeNull();
+    // 내용을 적으면 줄어든다
+    await upsertLog(t.mgrCtx1, { memberId: t.memberId, logType: "weekly", periodDate: WEEK, field: "issue", text: "국어 부족" });
+    expect(await missingWeeklyCount(t.mgrCtx1, WEEK)).toBe(0);
+  });
+});
+

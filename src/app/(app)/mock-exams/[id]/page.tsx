@@ -1,3 +1,4 @@
+import { ExportLink } from "@/components/app/export-link";
 import Link from "next/link";
 import { InlineForm } from "@/components/app/inline-form";
 import { PageHeader } from "@/components/app/page-header";
@@ -24,9 +25,12 @@ async function MockExamRoundPage({ params }: { params: Promise<{ id: string }> }
         title={`${round.yearMonth} · ${round.name}`}
         description={`응시료 ${round.price.toLocaleString()}원 · 등록 회원 ${rows.length}명`}
         actions={
-          <Button asChild variant="outline" size="sm">
-            <Link href="/mock-exams">회차 목록</Link>
-          </Button>
+          <>
+            {canManage ? <ExportLink href={`/api/export/mock-exam?id=${round.id}`} label="신청자 엑셀" /> : null}
+            <Button asChild variant="outline" size="sm">
+              <Link href="/mock-exams">회차 목록</Link>
+            </Button>
+          </>
         }
       />
       <div className="mb-4 grid gap-3 sm:grid-cols-4">
@@ -92,7 +96,7 @@ async function MockExamRoundPage({ params }: { params: Promise<{ id: string }> }
                       </select>
                       <Input name="subjects" defaultValue={r.subjects ?? ""} placeholder="과목 조합" className="w-44" />
                       <Input name="paidAt" type="date" defaultValue={r.paidAt ?? ""} className="w-40" aria-label="결제일" />
-                      <Input name="paidAmount" type="number" min={0} step={1000} defaultValue={r.paidAmount ?? (r.applied ? round.price : "")} placeholder="결제액" className="w-28" />
+                      <Input name="paidAmount" type="number" min={0} step={1000} defaultValue={r.paidAmount ?? ""} placeholder={`결제액 (${round.price.toLocaleString("ko-KR")})`} aria-label="결제액" className="w-36" />
                       <Input name="note" defaultValue={r.note ?? ""} placeholder="비고" className="w-36" />
                     </InlineForm>
                   </td>

@@ -1,3 +1,4 @@
+import { ExportLink } from "@/components/app/export-link";
 import Link from "next/link";
 import { InlineForm } from "@/components/app/inline-form";
 import { Button } from "@/components/ui/button";
@@ -33,6 +34,7 @@ async function SettlementPage({ searchParams }: { searchParams: Promise<{ month?
         <Button asChild variant="outline" size="sm">
           <Link href={`/meals/settlement?month=${shiftMonth(month, 1)}`}>다음 달</Link>
         </Button>
+        <ExportLink href={`/api/export/meals?month=${month}`} label="엑셀" />
         <span className="ml-auto text-sm">
           총 {st.totals.mealCount}식 · 청구 {st.totals.amount.toLocaleString()}원 · 입금 {st.totals.paidAmount.toLocaleString()}원 · 미수{" "}
           <span className={cn("font-semibold", st.totals.amount - st.totals.paidAmount > 0 && "text-rose-700")}>{(st.totals.amount - st.totals.paidAmount).toLocaleString()}원</span>

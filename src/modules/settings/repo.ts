@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
-import { and, asc, desc, eq, inArray, isNull, ne, or } from "drizzle-orm";
+import { and, asc, desc, eq, gte, ilike, inArray, isNull, lt, ne, or, sql } from "drizzle-orm";
+import { addDays, toDate } from "@/lib/rules/week";
 import { db as defaultDb, type Db, type Tx } from "@/db/client";
 import { auditLogs, boardItems, branches, customFieldDefs, memberships, penaltyRules, seats, users, type BoardItemKind, type BranchRole, type BranchSettings } from "@/db/schema";
 import { CUSTOM_FIELD_TYPES, type CustomFieldType } from "@/lib/rules/custom-fields";
@@ -50,6 +51,14 @@ export async function updateBranchSettings(ctx: Ctx, patch: Partial<BranchSettin
     const [b] = await tx.select().from(branches).where(eq(branches.id, ctx.branchId)).limit(1);
     if (!b) throw new NotFoundError("지점을 찾을 수 없습니다");
     const next: BranchSettings = { ...b.settings, ...patch };
+    if (patch.roundSchedule) {
+      // 대시보드의 '라운딩 지연' 판단이 시각을 글자로 견준다. "9:00" 은 "14:30" 보다 뒤로 읽혀 그 회차가 영영 지연으로 안 잡힌다
+      next.roundSchedule = patch.roundSchedule.map((t) => {
+        const m = t.trim().match(/^(\d{1,2}):(\d{2})$/);
+        if (!m || Number(m[1]) > 23 || Number(m[2]) > 59) throw new ValidationError(`회차 시간표는 09:00 형식으로 적어 주세요 (읽을 수 없는 값: ${t})`);
+        return `${m[1].padStart(2, "0")}:${m[2]}`;
+      });
+    }
     if (!Number.isInteger(next.roundsPerDay) || next.roundsPerDay < 1 || next.roundsPerDay > 24) {
       throw new ValidationError("하루 회차 수는 1~24 사이여야 합니다");
     }
@@ -260,7 +269,8 @@ export async function upsertUser(ctx: Ctx, input: UserInput, db: Db = defaultDb)
   requireRole(ctx, ...MANAGER_ROLES);
   if (ctx.role === "branch_manager" && !BM_ALLOWED.includes(input.role)) throw new ForbiddenError("지점장은 멘토·조교 계정만 관리할 수 있습니다");
   const loginId = input.loginId.trim();
-  if (!/^[a-z0-9_.-]{3,30}$/i.test(loginId)) throw new ValidationError("아이디는 영문·숫자 3~30자");
+  // 처음 설정과 같은 규칙(2~30자). 3자 이상으로 두면 처음 설정에서 만든 두 글자 아이디(hq 등)의 줄을 다시 저장할 수 없다
+  if (!/^[a-z0-9_.-]{2,30}$/i.test(loginId)) throw new ValidationError("아이디는 영문·숫자 2~30자");
   if (!input.name.trim()) throw new ValidationError("이름을 입력하세요");
   if (input.password !== undefined) {
     const err = validatePassword(input.password);
@@ -466,14 +476,42 @@ export async function upsertCustomFieldDef(ctx: Ctx, input: CustomFieldInput, db
 // ---------- 감사 로그 ----------
 export type AuditRow = typeof auditLogs.$inferSelect & { actorName: string | null };
 
-export async function listAuditLogs(ctx: Ctx, limit = 200, db: Db = defaultDb): Promise<AuditRow[]> {
+export type AuditFilter = { entity?: string; action?: string; actorId?: string; from?: string; to?: string; q?: string; limit?: number };
+
+/**
+ * 감사 로그. 대상·동작·행위자·기간·글자로 좁혀 찾는다 — "누가 이 회원을 고쳤나"를 목록을 훑지 않고 찾기 위한 것.
+ * q 는 변경 전·후 내용과 행위자 이름에서 찾는다. 날짜는 매장 날짜(그날 00:00 ~ 다음 날 00:00)로 자른다.
+ */
+export async function listAuditLogs(ctx: Ctx, filter: AuditFilter = {}, db: Db = defaultDb): Promise<AuditRow[]> {
   requireRole(ctx, ...MANAGER_ROLES);
+  const conds = [eq(auditLogs.branchId, ctx.branchId)];
+  const isDate = (v?: string): v is string => Boolean(v && /^\d{4}-\d{2}-\d{2}$/.test(v));
+  if (filter.entity) conds.push(eq(auditLogs.entity, filter.entity));
+  if (filter.action) conds.push(eq(auditLogs.action, filter.action));
+  if (filter.actorId && /^[0-9a-f-]{36}$/i.test(filter.actorId)) conds.push(eq(auditLogs.actorId, filter.actorId));
+  if (isDate(filter.from)) conds.push(gte(auditLogs.at, toDate(filter.from)));
+  if (isDate(filter.to)) conds.push(lt(auditLogs.at, addDays(filter.to, 1)));
+  const q = filter.q?.trim();
+  if (q) {
+    const like = `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
+    conds.push(or(sql`cast(${auditLogs.before} as text) ilike ${like}`, sql`cast(${auditLogs.after} as text) ilike ${like}`, ilike(users.name, like))!);
+  }
   const rows = await db
     .select({ a: auditLogs, actorName: users.name })
     .from(auditLogs)
     .leftJoin(users, eq(users.id, auditLogs.actorId))
-    .where(eq(auditLogs.branchId, ctx.branchId))
+    .where(and(...conds))
     .orderBy(desc(auditLogs.at))
-    .limit(limit);
+    .limit(Math.min(Math.max(filter.limit ?? 200, 1), 1000));
   return rows.map((r) => ({ ...r.a, actorName: r.actorName }));
+}
+
+/** 필터 선택지: 이 지점 감사 로그에 나온 행위자와 대상·동작 종류 */
+export async function auditFacets(ctx: Ctx, db: Db = defaultDb): Promise<{ actors: { id: string; name: string }[]; entities: string[]; actions: string[] }> {
+  requireRole(ctx, ...MANAGER_ROLES);
+  const [actors, kinds] = await Promise.all([
+    db.selectDistinct({ id: users.id, name: users.name }).from(auditLogs).innerJoin(users, eq(users.id, auditLogs.actorId)).where(eq(auditLogs.branchId, ctx.branchId)).orderBy(asc(users.name)),
+    db.selectDistinct({ entity: auditLogs.entity, action: auditLogs.action }).from(auditLogs).where(eq(auditLogs.branchId, ctx.branchId)),
+  ]);
+  return { actors, entities: [...new Set(kinds.map((k) => k.entity))].sort(), actions: [...new Set(kinds.map((k) => k.action))].sort() };
 }

@@ -4,13 +4,14 @@ import { useActionState } from "react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { keepInput } from "@/lib/keep-input";
 import { login, type LoginState } from "./actions";
 
 export function LoginForm({ next }: { next: string }) {
   const [state, action, pending] = useActionState<LoginState, FormData>(login, {});
 
   return (
-    <form action={action} className="space-y-5">
+    <form onSubmit={keepInput(action)} className="space-y-5">
       <input type="hidden" name="next" value={next} />
       <div className="space-y-2">
         <Label htmlFor="loginId">아이디</Label>

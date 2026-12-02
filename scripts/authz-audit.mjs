@@ -25,7 +25,8 @@ const problems = [];
 for (const f of files.filter((x) => x.endsWith("actions.ts"))) {
   const src = readFileSync(f, "utf8");
   for (const [, name, , body] of src.matchAll(/export async function (\w+)\s*\(([\s\S]*?)\)\s*:\s*Promise<[^>]*>\s*\{([\s\S]*?)\n\}/g)) {
-    if (!/withRequestRls|withRls/.test(body)) problems.push(`${f} · ${name}(): withRequestRls 없이 DB 를 만진다`);
+    // withActionRls·withQuietActionRls 는 withRequestRls 를 감싼 것이다(src/lib/rls.ts) — DB 오류를 안내 문구로 바꾸는 층이 하나 더 있을 뿐
+    if (!/withRequestRls|withActionRls|withQuietActionRls|withRls/.test(body)) problems.push(`${f} · ${name}(): withRequestRls 없이 DB 를 만진다`);
     if (!/getCtx\(\)/.test(body)) problems.push(`${f} · ${name}(): getCtx 없음`);
   }
 }

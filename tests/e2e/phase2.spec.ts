@@ -123,7 +123,8 @@ test.describe("근무일지", () => {
     const dailyCsv = await page.request.get(`/api/worklog/export?month=${today.slice(0, 7)}&layout=daily`);
     expect(dailyCsv.status()).toBe(200);
     const head = (await dailyCsv.text()).split("\r\n")[0];
-    expect(head).toContain(`${Number(today.slice(5, 7))}.${day}`);
+    // 날짜 머리글은 "15일" 꼴이다. "11.1" 과 "11.10" 은 엑셀에서 같은 숫자(11.1)가 되어 열을 구분할 수 없다
+    expect(head.split(",")).toContain(`${day}일`);
     expect(head.endsWith("합계")).toBe(true);
   });
 

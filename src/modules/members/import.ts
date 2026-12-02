@@ -1,9 +1,10 @@
 import { and, eq } from "drizzle-orm";
 import { db as defaultDb, type Db } from "@/db/client";
 import { members, seats, type MemberStatus } from "@/db/schema";
+import { toMessage } from "@/lib/action-utils";
 import { MANAGER_ROLES, requireRole, type Ctx } from "@/lib/auth/ctx";
 import { normalizeBool, normalizeDate, normalizePhone, parsePeriod, PHONE_RE, splitNameSuffix, splitSchoolGrade, statusFromToken } from "@/lib/rules/import-parsers";
-import { createMember, getMember, updateMember } from "./repo";
+import { assignSeat, changeStatus, createMember, getMember, updateMember } from "./repo";
 import { STATUS_LABEL, TRACKS } from "./schema";
 
 export type ImportField =
@@ -105,6 +106,8 @@ export type ImportRow = {
   enrollStart: string | null;
   enrollEnd: string | null;
   status: MemberStatus;
+  /** 시트가 상태를 말해 줬는가(상태 칸, 좌석 칸의 '상담'·'종료', 좌석번호). 아니면 기존 회원의 상태·좌석을 건드리지 않는다 */
+  statusKnown?: boolean;
   firstRegisteredAt: string | null;
   firstCounseledAt: string | null;
   /** 시트에 칸이 없거나 비었으면 null(미확인) */
@@ -133,6 +136,8 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
     .leftJoin(seats, eq(seats.id, members.seatId))
     .where(eq(members.branchId, ctx.branchId));
   const seenSeats = new Map<number, number>();
+  /** 이 파일에서 새 회원으로 만들기로 한 사람 → 행 번호. 같은 사람이 두 줄이면 회원이 둘 생긴다 */
+  const seenNew = new Map<string, number>();
 
   data.slice(1).forEach((cells, idx) => {
     const rowNo = idx + 2;
@@ -174,6 +179,9 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
     const enrollStart = normalizeDate(get("enrollStart")) ?? period?.startDate ?? periodStartOnly;
     const enrollEnd = normalizeDate(get("enrollEnd")) ?? period?.endDate ?? null;
     if (periodRaw && !period && !periodStartOnly) warnings.push({ row: rowNo, message: `등록기간 '${periodRaw}' 표기를 읽을 수 없어 비웠습니다` });
+    // 날짜 칸에 값이 있는데 못 읽었으면 말없이 버리지 않는다 (등록기간이 통째로 빠진다)
+    if (get("enrollStart") && !normalizeDate(get("enrollStart"))) warnings.push({ row: rowNo, message: `등록 시작일 '${get("enrollStart")}' 형식을 읽을 수 없습니다 (예: 2026-09-07)` });
+    if (get("enrollEnd") && !normalizeDate(get("enrollEnd"))) warnings.push({ row: rowNo, message: `등록 종료일 '${get("enrollEnd")}' 형식을 읽을 수 없습니다 (예: 2026-10-06)` });
     if (enrollStart && !enrollEnd) warnings.push({ row: rowNo, message: "등록 종료일이 없어 등록기간을 만들지 않았습니다" });
     const seatRaw = get("seatNo");
     let seatNo: number | null = seatRaw ? Number(seatRaw) : null;
@@ -183,7 +191,11 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
       seatNo = null;
     }
     const statusRaw = get("status");
-    let status: MemberStatus = statusRaw && STATUS_BY_LABEL[statusRaw] ? STATUS_BY_LABEL[statusRaw] : (seatStatus ?? (seatNo ? "enrolled" : "prospect"));
+    // 상태 칸은 상담·등록·휴원·퇴원 말고도 종료·재원·이용중 같은 표기를 쓴다 (좌석 칸에서 읽는 것과 같은 규칙)
+    const statusFromColumn: MemberStatus | null = statusRaw ? (STATUS_BY_LABEL[statusRaw] ?? statusFromToken(statusRaw)) : null;
+    if (statusRaw && !statusFromColumn) warnings.push({ row: rowNo, message: `상태 '${statusRaw}'을(를) 알 수 없어 좌석 유무로 정했습니다 (상담·등록·휴원·퇴원 중 하나로 적어 주세요)` });
+    const statusKnown = Boolean(statusFromColumn || seatStatus || seatNo);
+    let status: MemberStatus = statusFromColumn ?? seatStatus ?? (seatNo ? "enrolled" : "prospect");
     if (status !== "enrolled" && seatNo !== null) {
       warnings.push({ row: rowNo, message: `상태가 '${STATUS_LABEL[status]}'이라 좌석 ${seatNo}번을 배정하지 않았습니다` });
       seatNo = null;
@@ -207,7 +219,15 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
     if (get("firstCounseledAt") && !firstCounseledAt) warnings.push({ row: rowNo, message: `첫 상담일 '${get("firstCounseledAt")}' 형식을 읽을 수 없어 비웠습니다` });
     // 동의/거부/미확인 세 값이다. 빈 칸을 거부로 바꾸면 실제로 동의한 사람에게 못 보내게 된다.
     const optInRaw = get("marketingOptIn");
-    const marketingOptIn = !optInRaw ? null : /^(false|no|n|x|미동의|거부|비동의)$/i.test(optInRaw) ? false : normalizeBool(optInRaw) || /^(true|y|yes|동의)$/i.test(optInRaw);
+    const optInYes = normalizeBool(optInRaw) || /^(동의|동의함|수신|수신동의|ㅇ)$/i.test(optInRaw);
+    const optInNo = /^(false|no|n|x|0|미동의|거부|비동의|수신거부)$/i.test(optInRaw);
+    // 뜻을 알 수 없는 값은 거부가 아니라 미확인이다. 거부로 바꾸면 동의한 사람에게 못 보낸다
+    const marketingOptIn = !optInRaw ? null : optInNo ? false : optInYes ? true : null;
+    if (optInRaw && !optInNo && !optInYes) warnings.push({ row: rowNo, message: `마케팅 동의 '${optInRaw}' 값을 알 수 없어 미확인으로 두었습니다 (동의/거부로 적어 주세요)` });
+    const focusRaw = get("focusCare");
+    const focusNo = /^(false|no|n|x|0|아니오|-)$/i.test(focusRaw);
+    const focusCare = !focusRaw ? null : normalizeBool(focusRaw) ? true : focusNo ? false : null;
+    if (focusRaw && focusCare === null) warnings.push({ row: rowNo, message: `집중관리 '${focusRaw}' 값을 알 수 없어 바꾸지 않았습니다 (O/X 로 적어 주세요)` });
     const memo = [get("memo"), ...memoParts].filter(Boolean).join(" · ") || null;
     const r: ImportRow = {
       row: rowNo,
@@ -218,7 +238,7 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
       gender: get("gender") || null,
       memberKind,
       studentType: get("studentType") || null,
-      focusCare: get("focusCare") ? normalizeBool(get("focusCare")) : null,
+      focusCare,
       target: get("target") || null,
       school,
       grade,
@@ -230,6 +250,7 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
       enrollStart,
       enrollEnd,
       status,
+      statusKnown,
       firstRegisteredAt,
       firstCounseledAt,
       marketingOptIn,
@@ -258,8 +279,10 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
       }
       if (seatNo === null) {
         r.seatNo = null;
-        status = statusRaw && STATUS_BY_LABEL[statusRaw] ? STATUS_BY_LABEL[statusRaw] : "prospect";
+        status = statusFromColumn ?? "prospect";
         r.status = status;
+        // 좌석을 못 읽어 상담으로 떨어뜨린 것이지 시트가 상담이라고 한 게 아니다. 기존 회원의 상태를 이 값으로 바꾸지 않는다
+        r.statusKnown = Boolean(statusFromColumn);
       }
     }
 
@@ -270,7 +293,10 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
       // 상담·퇴원 회원은 시트에 좌석도 연락처도 없는 일이 흔하다. 그대로 두면 다시 넣을 때마다
       // 같은 사람이 한 명씩 늘어난다. 이름이 같은 회원이 한 명뿐이면 그 사람으로 본다.
       const sameName = existing.filter((m) => m.name === name);
-      if (sameName.length === 1) {
+      if (sameName.length === 1 && phone && sameName[0].phone && sameName[0].phone !== phone) {
+        // 이름만 같고 연락처가 다르면 다른 사람이다. 합치면 예전 회원(퇴원한 동명이인 등)의 기록에 새 사람이 덮인다
+        warnings.push({ row: rowNo, message: `${name}: 이름이 같은 회원이 있지만 연락처가 달라 새 회원으로 만듭니다` });
+      } else if (sameName.length === 1) {
         match = sameName[0];
         matchNote = "이름이 같은 회원이 한 명뿐이라 그 회원을 갱신합니다 (좌석·연락처로는 확인하지 못했습니다)";
       } else if (sameName.length > 1) {
@@ -280,6 +306,12 @@ export async function previewImport(ctx: Ctx, data: string[][], mapping: Record<
     if (match) {
       r.existingId = match.id;
       warnings.push({ row: rowNo, message: `${name}: ${matchNote}` });
+    } else if (name) {
+      // 새로 만들 사람이 같은 파일에 또 있으면(이름과 연락처가 같거나, 둘 다 연락처·좌석이 없으면) 회원이 둘 생긴다
+      const key = phone ? `${name}|${phone}` : r.seatNo === null ? `${name}|` : null;
+      const first = key ? seenNew.get(key) : undefined;
+      if (first) errors.push({ row: rowNo, message: `${first}행과 같은 사람입니다 (이름${phone ? "·연락처" : ""}가 같음). 회원이 두 번 만들어지지 않게 건너뜁니다` });
+      else if (key) seenNew.set(key, rowNo);
     }
     rows.push(r);
   });
@@ -299,11 +331,13 @@ export async function commitImport(ctx: Ctx, rows: ImportRow[], db: Db = default
   const failed: ImportMessage[] = [];
   for (const r of rows) {
     try {
-      await commitRow(ctx, r, seatByNo, db);
+      // 한 행은 통째로 반영되거나 통째로 실패한다 (정보는 고쳐졌는데 좌석 배정에서 실패해 반쯤 남는 일이 없게)
+      await db.transaction((tx) => commitRow(ctx, r, seatByNo, tx));
       if (r.existingId) updated++;
       else created++;
     } catch (e) {
-      failed.push({ row: r.row, message: e instanceof Error ? e.message : "처리 실패" });
+      // 사유는 사용자가 읽을 말로. DB 오류 원문(쿼리와 그 행의 값)을 그대로 보여 주지 않는다
+      failed.push({ row: r.row, message: toMessage(e) });
     }
   }
   return { created, updated, failed };
@@ -334,11 +368,16 @@ async function commitRow(ctx: Ctx, r: ImportRow, seatByNo: Map<number, string>, 
     };
     if (r.existingId) {
       const cur = await getMember(ctx, r.existingId, db);
+      const curGuardian = cur.guardians[0];
+      // 자동으로 붙는 메모("시트 표기 /3" 등)가 직원이 쓴 메모를 덮지 않게 이어 붙인다. 같은 표를 다시 넣어도 거듭 붙지 않는다
+      const memo = !r.memo ? cur.memo : !cur.memo ? r.memo : cur.memo.includes(r.memo) ? cur.memo : `${cur.memo} · ${r.memo}`;
       await updateMember(
         ctx,
         r.existingId,
         {
           ...base,
+          // 보호자: 시트에 있는 칸만 고친다. 연락처만 있는 표가 이름·관계를 지우거나, 형식이 틀려 버려진 연락처가 저장된 번호를 지우지 않게
+          guardian: guardian || curGuardian ? { name: r.guardianName ?? curGuardian?.name ?? null, relation: curGuardian?.relation ?? null, phone: r.guardianPhone ?? curGuardian?.phone ?? null } : null,
           // 시트에 없던 칸은 기존 값을 그대로 둔다 (붙여넣은 시트가 일부 칸만 가진 경우가 많다)
           memberKind: r.memberKind ?? cur.memberKind,
           focusCare: r.focusCare ?? cur.focusCare,
@@ -351,7 +390,7 @@ async function commitRow(ctx: Ctx, r: ImportRow, seatByNo: Map<number, string>, 
           track: r.track ?? cur.track,
           target: r.target ?? cur.target,
           address: r.address ?? cur.address,
-          memo: r.memo ?? cur.memo,
+          memo,
           fieldNote: r.fieldNote ?? cur.fieldNote,
           firstRegisteredAt: r.firstRegisteredAt ?? cur.firstRegisteredAt,
           firstCounseledAt: r.firstCounseledAt ?? cur.firstCounseledAt,
@@ -360,6 +399,18 @@ async function commitRow(ctx: Ctx, r: ImportRow, seatByNo: Map<number, string>, 
         },
         db,
       );
+      // 시트가 상태·좌석을 말해 줬으면 반영한다. 미리보기에는 시트의 좌석·상태가 보이는데 실제로는 안 바뀌던 문제.
+      // 상태·좌석 칸이 없는 표(연락처만 고치는 표)는 statusKnown 이 아니라 건드리지 않는다
+      if (r.statusKnown) {
+        const seatId = r.seatNo !== null ? (seatByNo.get(r.seatNo) ?? null) : null;
+        if (r.status !== cur.status) {
+          // 등록으로 바꾸면서 자리도 정해졌으면, 예전 자리(휴원 때 쓰던 자리)를 되살리지 않도록 먼저 옮긴다
+          if (r.status === "enrolled" && seatId && cur.seatId !== seatId) await assignSeat(ctx, r.existingId, seatId, db);
+          await changeStatus(ctx, r.existingId, r.status, db);
+        } else if (r.status === "enrolled" && seatId && cur.seatId !== seatId) {
+          await assignSeat(ctx, r.existingId, seatId, db);
+        }
+      }
     } else {
       await createMember(ctx, { ...base, memberKind: r.memberKind ?? "student", focusCare: r.focusCare ?? false, status: r.status, seatId: r.seatNo !== null ? (seatByNo.get(r.seatNo) ?? null) : null }, db);
     }

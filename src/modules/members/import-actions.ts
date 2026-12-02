@@ -1,6 +1,6 @@
 "use server";
 
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls, withRequestRls } from "@/lib/rls";
 import { revalidatePath } from "next/cache";
 import { toMessage } from "@/lib/action-utils";
 import { getCtx } from "@/lib/auth/ctx";
@@ -21,7 +21,7 @@ export async function parseImportAction(text: string): Promise<ParseResult> {
 }
 
 export async function previewImportAction(data: string[][], mapping: Record<number, ImportField | null>): Promise<ImportPreview | { error: string }> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       return await previewImport(ctx, data, mapping, todayKey());
@@ -32,7 +32,7 @@ export async function previewImportAction(data: string[][], mapping: Record<numb
 }
 
 export async function commitImportAction(rows: ImportRow[]): Promise<ImportResult | { error: string }> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     try {
       const r = await commitImport(ctx, rows);

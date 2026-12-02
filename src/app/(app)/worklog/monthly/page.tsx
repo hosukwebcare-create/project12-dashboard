@@ -107,9 +107,11 @@ async function MonthlyWorklogPage({ searchParams }: { searchParams: Promise<{ mo
                   <td className="px-3 py-2 text-right tabular-nums">{formatHours(r.overtimeX100)}h</td>
                   <td className="px-3 py-2 text-right tabular-nums">{formatHours(r.confirmedX100)}h</td>
                   <td className="px-3 py-1 text-right">
-                    <InlineRate userId={r.userId} name={r.userName} value={r.hourlyRate} save={patchStaffProfileAction} />
+                    <InlineRate key={`${r.userId}-${month}-${r.hourlyRate ?? ""}`} userId={r.userId} name={r.userName} value={r.hourlyRate} month={month} save={patchStaffProfileAction} />
                   </td>
-                  <td className="px-3 py-2 text-right font-semibold tabular-nums">{r.estimatedPay?.toLocaleString() ?? "-"}</td>
+                  <td className="px-3 py-2 text-right font-semibold tabular-nums">{r.estimatedPay?.toLocaleString() ?? "-"}
+                    {r.mixedRate ? <span className="ml-1 text-[11px] font-normal text-muted-foreground" title="이 달 안에서 시급이 바뀌어 날짜마다 그날의 시급으로 계산했습니다">*</span> : null}
+                  </td>
                 </tr>
               ))}
             </tbody>
@@ -125,7 +127,7 @@ async function MonthlyWorklogPage({ searchParams }: { searchParams: Promise<{ mo
           </table>
         </div>
       )}
-      <p className="mt-2 text-xs text-muted-foreground">예상 급여 = (근무시간 + 초과) × 시급. 시급은 이 표에서 바로 고칩니다. 실제 지급은 본사 확인 시간을 기준으로 급여 담당자가 확정합니다.</p>
+      <p className="mt-2 text-xs text-muted-foreground">예상 급여 = (근무시간 + 초과) × 그날의 시급. 시급을 이 표에서 고치면 <b>보고 있는 달의 1일부터</b> 적용되고, 그 전 달의 급여는 바뀌지 않습니다(지난 달 시급을 고치려면 그 달로 가서 고칩니다). 실제 지급은 본사 확인 시간을 기준으로 급여 담당자가 확정합니다.</p>
 
       {rows.length ? (
         <section className="mt-6" aria-labelledby="by-date">

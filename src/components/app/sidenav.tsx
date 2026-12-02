@@ -25,9 +25,9 @@ const ICONS = {
 
 /** 사이드바 그룹. 순서는 nav-items 의 순서를 따르되 그룹 머리글로 묶는다 */
 const GROUPS: { label: string; hrefs: string[] }[] = [
-  { label: "운영", hrefs: ["/", "/members", "/counsel/weekly", "/mock-exams"] },
+  { label: "운영", hrefs: ["/", "/hq", "/members", "/counsel/weekly", "/mock-exams"] },
   { label: "현장", hrefs: ["/rounding", "/meals", "/worklog"] },
-  { label: "정산", hrefs: ["/payments"] },
+  { label: "정산", hrefs: ["/payments", "/reports"] },
   { label: "소통", hrefs: ["/handover", "/issues", "/alimtalk", "/notifications"] },
   { label: "관리", hrefs: ["/settings/branch"] },
 ];

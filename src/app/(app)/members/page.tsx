@@ -1,3 +1,4 @@
+import { ExportLink } from "@/components/app/export-link";
 import { Plus, Upload } from "lucide-react";
 import Link from "next/link";
 import { PageHeader } from "@/components/app/page-header";
@@ -6,20 +7,28 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import type { MemberStatus } from "@/db/schema";
 import { getCtx, MANAGER_ROLES } from "@/lib/auth/ctx";
-import { listMembers } from "@/modules/members/repo";
+import { listMembersPage, MEMBER_PAGE_SIZE } from "@/modules/members/repo";
 import { MEMBER_STATUSES } from "@/modules/members/schema";
 import { guarded } from "@/lib/page-guard";
 
 export const metadata = { title: "회원" };
 
-type Search = { status?: string; focus?: string; q?: string };
+type Search = { status?: string; focus?: string; q?: string; page?: string };
 
 async function MembersPage({ searchParams }: { searchParams: Promise<Search> }) {
   const ctx = await getCtx();
   const sp = await searchParams;
   const status = MEMBER_STATUSES.includes(sp.status as MemberStatus) ? (sp.status as MemberStatus) : undefined;
   const focusCare = sp.focus === "1" ? true : undefined;
-  const rows = await listMembers(ctx, { status, focusCare, q: sp.q });
+  const { rows, total, page, pages } = await listMembersPage(ctx, { status, focusCare, q: sp.q }, Number(sp.page ?? 1));
+  const pageHref = (n: number) => {
+    const qs = new URLSearchParams();
+    if (status) qs.set("status", status);
+    if (focusCare) qs.set("focus", "1");
+    if (sp.q) qs.set("q", sp.q);
+    if (n > 1) qs.set("page", String(n));
+    return `/members?${qs.toString()}`;
+  };
   const canManage = MANAGER_ROLES.includes(ctx.role);
   const showPhone = ctx.role !== "assistant";
 
@@ -39,10 +48,11 @@ async function MembersPage({ searchParams }: { searchParams: Promise<Search> }) 
     <div>
       <PageHeader
         title="회원"
-        description={`${ctx.branchName} · ${rows.length}명`}
+        description={`${ctx.branchName} · ${total}명`}
         actions={
           canManage ? (
             <>
+              <ExportLink href={`/api/export/members${status ? `?status=${status}` : ""}`} label="엑셀" />
               <Button asChild variant="outline">
                 <Link href="/members/import">
                   <Upload /> CSV 이관
@@ -62,6 +72,7 @@ async function MembersPage({ searchParams }: { searchParams: Promise<Search> }) 
         <div className="pill-nav">
           {chip("전체", {}, !status && !focusCare)}
           {chip("등록", { status: "enrolled" }, status === "enrolled")}
+          {chip("휴원", { status: "paused" }, status === "paused")}
           {chip("상담", { status: "prospect" }, status === "prospect")}
           {chip("퇴원", { status: "withdrawn" }, status === "withdrawn")}
           {chip("집중관리", { focus: "1" }, Boolean(focusCare))}
@@ -131,6 +142,28 @@ async function MembersPage({ searchParams }: { searchParams: Promise<Search> }) 
           </tbody>
         </table>
       </div>
+      {pages > 1 ? (
+        <nav className="mt-3 flex items-center justify-between gap-3 text-sm" aria-label="쪽 이동">
+          <span className="text-muted-foreground tabular-nums">
+            {total}명 중 {(page - 1) * MEMBER_PAGE_SIZE + 1}~{Math.min(page * MEMBER_PAGE_SIZE, total)}
+          </span>
+          <span className="flex items-center gap-2">
+            {page > 1 ? (
+              <Button asChild variant="outline" size="sm">
+                <Link href={pageHref(page - 1)}>이전</Link>
+              </Button>
+            ) : null}
+            <span className="tabular-nums">
+              {page} / {pages}
+            </span>
+            {page < pages ? (
+              <Button asChild variant="outline" size="sm">
+                <Link href={pageHref(page + 1)}>다음</Link>
+              </Button>
+            ) : null}
+          </span>
+        </nav>
+      ) : null}
     </div>
   );
 }

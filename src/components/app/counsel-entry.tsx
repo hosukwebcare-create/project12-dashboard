@@ -10,6 +10,7 @@ import { fmtDateTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { addCommentAction, saveLogAction, type SaveLogState } from "@/modules/counsel/actions";
 import type { CounselLogDetail } from "@/modules/counsel/repo";
+import { keepInput } from "@/lib/keep-input";
 
 type Props = {
   memberId: string;
@@ -84,7 +85,7 @@ function FieldColumn(props: { title: string; who: string; field: "issue" | "reso
         ) : null}
       </header>
       {props.editable ? (
-        <form action={action} onSubmit={() => setDirty(false)} className="mt-3">
+        <form onSubmit={keepInput(action, () => setDirty(false))} className="mt-3">
           <input type="hidden" name="memberId" value={props.memberId} />
           <input type="hidden" name="logType" value={props.logType} />
           <input type="hidden" name="periodDate" value={props.periodDate} />
@@ -103,7 +104,7 @@ function FieldColumn(props: { title: string; who: string; field: "issue" | "reso
           />
           <div className="mt-2 flex items-center justify-end gap-3 border-t border-border pt-2">
             {state.error ? <p className="mr-auto text-sm text-destructive">{state.error}</p> : null}
-            {state.ok && !dirty ? <span className="text-xs text-muted-foreground">저장됨</span> : dirty ? <span className="text-xs text-warning">저장되지 않은 변경</span> : null}
+            {state.ok && !dirty ? <span className="text-xs text-muted-foreground">저장됨</span> : dirty || state.error ? <span className="text-xs text-warning">저장되지 않은 변경</span> : null}
             <Button type="submit" size="sm" disabled={pending}>
               {pending ? "저장 중…" : "저장"}
             </Button>

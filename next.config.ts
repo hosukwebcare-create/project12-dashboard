@@ -41,6 +41,9 @@ const nextConfig: NextConfig = {
   output: "standalone",
   // 어떤 프레임워크로 만들었는지 알려 주는 X-Powered-By 를 빼서 공격자가 고를 취약점 목록을 줄인다
   poweredByHeader: false,
+  // 배포마다 다른 값. 배포 전에 열어 둔 화면(태블릿의 라운딩 표, 모니터의 현황판)이 새 서버와 버전이 다른 것을 알아채
+  // 스스로 새로 고친다 — 없으면 새로 고칠 때까지 저장이 실패해 '미전송'으로 쌓인다. 값이 없으면(로컬) 꺼진다
+  deploymentId: process.env.RAILWAY_GIT_COMMIT_SHA || process.env.GIT_COMMIT || undefined,
   async headers() {
     return [{ source: "/(.*)", headers: securityHeaders }];
   },

@@ -116,3 +116,21 @@ export type DayCell = { grade: Grade; points: number; penaltyRuleId: string | nu
 export function autoAttendanceCell(grade: Grade): DayCell {
   return { grade, points: 0, penaltyRuleId: null, note: AUTO_ATTENDANCE_NOTE, isIssue: false, auto: true };
 }
+
+/**
+ * 명단 지문. 표를 열어 둔 화면이 30초마다 받아 자기가 그린 명단과 견준다 — 다르면(등록·퇴원·자리 이동) 화면을 새로 받는다.
+ * 순서와 무관하게 같은 명단이면 같은 값이 나온다.
+ */
+export function rosterKeyOf(rows: { memberId: string; seatNo: number | null }[]): string {
+  const text = rows
+    .map((r) => `${r.memberId}:${r.seatNo ?? ""}`)
+    .sort()
+    .join(",");
+  let h = 0x811c9dc5;
+  for (let i = 0; i < text.length; i++) {
+    h ^= text.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return `${rows.length}-${(h >>> 0).toString(16)}`;
+}
+

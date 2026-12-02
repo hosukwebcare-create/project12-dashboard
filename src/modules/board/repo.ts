@@ -7,13 +7,15 @@ import { NotFoundError } from "@/lib/errors";
 import { maskName } from "@/lib/rules/masking";
 import { sumPoints } from "@/lib/rules/penalty";
 import { ATTENDANCE_KEY, ROUND_KEY } from "@/lib/rules/rounding";
-import { toDateKey, weekDays, weekStart } from "@/lib/rules/week";
+import { toDateKey, todayKey, weekDays, weekStart } from "@/lib/rules/week";
 import { penaltyRulesFor } from "@/modules/rounding/repo";
 import { boardItemsFor } from "@/modules/settings/repo";
 
 export type BoardData = {
   branchName: string;
   weekStart: string;
+  /** 서버(매장 시간)의 오늘. 모니터 기기의 시계가 틀려도 오늘 칸이 보이게 화면은 이 값으로 가린다 */
+  today: string;
   days: string[];
   rules: { name: string; points: number }[];
   items: { key: string; label: string; kind: "daily" | "round" }[];
@@ -80,6 +82,7 @@ export async function boardData(branchId: string, weekStartInput: string, db: Db
   return {
     branchName: branch.name,
     weekStart: ws,
+    today: todayKey(),
     days,
     rules: rules.map((r) => ({ name: r.name, points: r.points })),
     items: items.map((i) => ({ key: i.key, label: i.label, kind: i.kind })),

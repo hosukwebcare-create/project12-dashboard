@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { dashboard } from "@/modules/dashboard/repo";
 import { createIssue } from "@/modules/issues/repo";
-import { createMember } from "@/modules/members/repo";
+import { createMember, updateMember } from "@/modules/members/repo";
 import { completeSession, startSession, upsertCheck } from "@/modules/rounding/repo";
 import { seedTwoBranches } from "./helpers";
 import { resetDb } from "./setup";
@@ -37,6 +37,41 @@ describe("대시보드", () => {
     expect(d.recentRounds).toHaveLength(7);
     expect(d.recentRounds[0].date).toBe("2026-08-30");
     expect(d.recentRounds[6]).toEqual({ date: TODAY, done: 1 });
+  });
+
+  it("미해결 이슈 건수와 주간 벌점 합계는 화면에 보여 주는 5줄에 잘리지 않는다", async () => {
+    const t = await seedTwoBranches();
+    const late = t.rules.find((r) => r.name === "지각")!;
+    // 가장 먼저 등록한 긴급 이슈: 최신순 5건에는 못 들지만 긴급이라 목록 맨 위에 와야 한다
+    await createIssue(t.asstCtx1, { memberId: null, title: "긴급", body: null, severity: "high", source: "manual" });
+    for (let i = 0; i < 7; i++) {
+      const m = await createMember(t.mgrCtx1, { name: `회원${i}`, status: "enrolled", memberKind: "student", focusCare: false });
+      await upsertCheck(t.asstCtx1, { memberId: m, date: TODAY, itemKey: "attendance", roundNo: 0, grade: "p", penaltyRuleId: late.id });
+      await createIssue(t.asstCtx1, { memberId: m, title: `이슈${i}`, body: null, severity: "low", source: "manual" });
+    }
+    const d = await dashboard(t.mgrCtx1, TODAY);
+    expect(d.openIssues).toHaveLength(5); // 목록은 5줄만
+    expect(d.openIssues[0].title).toBe("긴급");
+    expect(d.openIssueCount).toBe(8);
+    expect(d.openIssueSeverities.filter((s) => s === "high")).toHaveLength(1);
+    expect(d.topPenalties).toHaveLength(5);
+    expect(d.weeklyPoints).toBe(28); // 지각 4점 × 7명
+
+    const { hqOverview } = await import("@/modules/dashboard/repo");
+    const b1 = (await hqOverview(t.hqCtx1, TODAY)).find((b) => b.branchId === t.b1.id)!;
+    expect(b1.openIssues).toBe(8);
+    expect(b1.weeklyPoints).toBe(28);
+  });
+
+  it("등록 기간이 이미 지난 회원도 만료 목록에 남는다. 재등록해 새 기간이 있으면 빠진다", async () => {
+    const t = await seedTwoBranches();
+    await createMember(t.mgrCtx1, { name: "지남", status: "enrolled", memberKind: "student", focusCare: false, enrollment: { startDate: "2026-08-04", endDate: "2026-09-03", planType: "regular" } });
+    const renewed = await createMember(t.mgrCtx1, { name: "재등록", status: "enrolled", memberKind: "student", focusCare: false, enrollment: { startDate: "2026-08-04", endDate: "2026-09-03", planType: "regular" } });
+    await updateMember(t.mgrCtx1, renewed, { name: "재등록", status: "enrolled", memberKind: "student", focusCare: false, enrollment: { startDate: "2026-09-04", endDate: "2026-10-03", planType: "regular" } }, undefined, TODAY);
+    await createMember(t.mgrCtx1, { name: "퇴원함", status: "withdrawn", memberKind: "student", focusCare: false, enrollment: { startDate: "2026-08-04", endDate: "2026-09-03", planType: "regular" } });
+
+    const d = await dashboard(t.mgrCtx1, TODAY);
+    expect(d.expiring.map((e) => [e.name, e.endDate, e.daysLeft])).toEqual([["지남", "2026-09-03", -2]]);
   });
 
   it("타 지점 데이터는 섞이지 않는다", async () => {

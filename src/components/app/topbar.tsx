@@ -1,4 +1,4 @@
-import { Bell, LogOut } from "lucide-react";
+import { Bell, LogOut, Search } from "lucide-react";
 import Link from "next/link";
 import { logout, switchBranch } from "@/app/(auth)/login/actions";
 import { ROLE_LABEL, type Ctx } from "@/lib/auth/ctx";
@@ -13,7 +13,21 @@ export function TopBar({ ctx, unread }: { ctx: Ctx; unread: number }) {
         <span className="hidden text-xs text-chrome-muted sm:inline">통합관리</span>
       </Link>
       <BranchSwitcher current={ctx.branchId} options={ctx.memberships} action={switchBranch} />
-      <div className="ml-auto flex items-center gap-1">
+      {/* 어느 화면에서든 회원을 찾는다. 이름·학교·좌석번호·연락처 뒷자리 */}
+      <form action="/search" role="search" className="relative ml-auto hidden w-56 sm:block lg:w-72">
+        <Search className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-chrome-muted" aria-hidden />
+        <input
+          name="q"
+          type="search"
+          placeholder="회원 찾기 — 이름·좌석·연락처"
+          aria-label="회원 찾기"
+          className="h-8 w-full rounded-md bg-white/10 pr-2 pl-8 text-sm text-chrome-foreground outline-none placeholder:text-chrome-muted focus-visible:bg-white/15 focus-visible:ring-2 focus-visible:ring-white/40"
+        />
+      </form>
+      <div className="flex items-center gap-1 max-sm:ml-auto">
+        <Link href="/search" aria-label="회원 찾기" className="flex size-8 items-center justify-center rounded-md text-chrome-muted transition-colors hover:bg-white/10 hover:text-chrome-foreground sm:hidden">
+          <Search className="size-[18px]" />
+        </Link>
         <Link href="/notifications" aria-label={`알림 ${unread}건`} className="relative flex size-8 items-center justify-center rounded-md text-chrome-muted transition-colors hover:bg-white/10 hover:text-chrome-foreground">
           <Bell className="size-[18px]" />
           {unread > 0 ? <span className="absolute top-1.5 right-1.5 size-1.5 rounded-full bg-primary-foreground" aria-hidden /> : null}

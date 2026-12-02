@@ -1,4 +1,4 @@
-import { toDateKey } from "./week";
+import { toDate } from "./week";
 
 /**
  * 이름 뒤 표기를 분리한다. "이상윤/S" → 단기, "장지아/3" → 뜻이 확인되지 않은 표기(tag)로 보존.
@@ -29,7 +29,8 @@ export function statusFromToken(raw: string): "prospect" | "enrolled" | "paused"
   return null;
 }
 
-export const PHONE_RE = /^01[016789]-\d{3,4}-\d{4}$/;
+/** 하이픈 표기로 맞춘 전화번호의 형식. 휴대폰과 일반전화(지역번호·070)를 받는다 — 보호자 연락처에는 집·직장 번호가 섞여 있다 */
+export const PHONE_RE = /^0\d{1,2}-\d{3,4}-\d{4}$/;
 
 /** "한백고3" / "가온고 2" → 학교·학년 */
 export function splitSchoolGrade(raw: string): { school: string | null; grade: string | null } {
@@ -40,42 +41,66 @@ export function splitSchoolGrade(raw: string): { school: string | null; grade: s
   return { school: s, grade: null };
 }
 
+/** 'YYYY-MM-DD' 가 달력에 있는 날짜인지. "2026-02-30" 같은 값은 DB 가 거부한다 */
+export function isRealDate(key: string): boolean {
+  const m = key.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return false;
+  const d = new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+  return d.getFullYear() === Number(m[1]) && d.getMonth() === Number(m[2]) - 1 && d.getDate() === Number(m[3]);
+}
+
 /**
  * 시트의 기간 표기를 날짜 쌍으로.
  * "7월16~8월17일[33일]" / "7월21일~8월17일 [28일]" / "2026-08-18 ~ 2026-09-17"
- * 연도가 없으면 기준일의 연도를 쓰고, 종료가 시작보다 앞서면 다음 해로 본다.
+ * 연도가 없으면 시작일이 기준일에 가장 가까운 해로 읽는다(작년·올해·내년 중). 기준일의 연도를 그대로 쓰면
+ * 1월에 가져오는 "12월16~1월15일" 이 한 해 뒤로 밀린다. 종료가 시작보다 앞서면 다음 해로 본다.
+ * 없는 날짜(2월 30일)가 들어 있으면 null.
  */
 export function parsePeriod(raw: string, today: string): { startDate: string; endDate: string } | null {
   const s = raw.trim();
   if (!s) return null;
   const iso = s.match(/(\d{4}-\d{2}-\d{2})\s*~\s*(\d{4}-\d{2}-\d{2})/);
-  if (iso) return { startDate: iso[1], endDate: iso[2] };
+  if (iso) return isRealDate(iso[1]) && isRealDate(iso[2]) ? { startDate: iso[1], endDate: iso[2] } : null;
   const ko = s.match(/(\d{1,2})\s*월\s*(\d{1,2})\s*일?\s*~\s*(\d{1,2})\s*월\s*(\d{1,2})\s*일?/);
   if (!ko) return null;
-  const year = Number(today.slice(0, 4));
-  const start = new Date(year, Number(ko[1]) - 1, Number(ko[2]));
-  let end = new Date(year, Number(ko[3]) - 1, Number(ko[4]));
-  if (end < start) end = new Date(year + 1, Number(ko[3]) - 1, Number(ko[4]));
-  return { startDate: toDateKey(start), endDate: toDateKey(end) };
+  const [sm, sd, em, ed] = [Number(ko[1]), Number(ko[2]), Number(ko[3]), Number(ko[4])];
+  const key = (y: number, m: number, d: number) => `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const base = toDate(today);
+  const thisYear = base.getFullYear();
+  let best: { startDate: string; endDate: string; gap: number } | null = null;
+  for (const y of [thisYear - 1, thisYear, thisYear + 1]) {
+    const startDate = key(y, sm, sd);
+    const endDate = em < sm || (em === sm && ed < sd) ? key(y + 1, em, ed) : key(y, em, ed);
+    if (!isRealDate(startDate) || !isRealDate(endDate)) continue;
+    const gap = Math.abs(toDate(startDate).getTime() - base.getTime());
+    if (!best || gap < best.gap) best = { startDate, endDate, gap };
+  }
+  return best ? { startDate: best.startDate, endDate: best.endDate } : null;
 }
 
+/**
+ * 전화번호를 하이픈 표기로. 휴대폰(010-1234-5678), 지역번호(031-123-4567, 02-123-4567) 를 알아본다.
+ * 숫자 칸으로 저장돼 맨 앞 0 이 빠진 휴대폰 번호(1012345678)는 0 을 되살린다.
+ * 전화번호로 볼 수 없으면 원문을 돌려준다 — 호출한 쪽이 형식 검사로 걸러낸다.
+ */
 export function normalizePhone(raw: string): string | null {
-  const digits = raw.replace(/\D/g, "");
-  if (!digits) return null;
-  if (digits.length === 11) return `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
-  if (digits.length === 10) return `${digits.slice(0, 3)}-${digits.slice(3, 6)}-${digits.slice(6)}`;
+  let digits = raw.replace(/\D/g, "");
+  if (!digits) return raw.trim() || null;
+  if (digits.length === 10 && digits.startsWith("10")) digits = `0${digits}`;
+  if (digits.startsWith("02") && (digits.length === 9 || digits.length === 10)) return `02-${digits.slice(2, digits.length - 4)}-${digits.slice(-4)}`;
+  if (digits.startsWith("0") && digits.length === 11) return `${digits.slice(0, 3)}-${digits.slice(3, 7)}-${digits.slice(7)}`;
+  if (digits.startsWith("0") && digits.length === 10) return `${digits.slice(0, 3)}-${digits.slice(3, 6)}-${digits.slice(6)}`;
   return raw.trim();
 }
 
-/** "2026-09-01" / "2026.9.1" / "2026년 9월 1일" → "2026-09-01". 읽을 수 없으면 null */
+/** "2026-09-01" / "2026.9.1" / "2026. 9. 7." / "2026년 9월 1일" → "2026-09-01". 읽을 수 없거나 없는 날짜면 null */
 export function normalizeDate(raw: string): string | null {
   const s = raw.trim();
   if (!s) return null;
-  const m = s.match(/^(\d{4})\s*(?:[./-]|년\s*)\s*(\d{1,2})\s*(?:[./-]|월\s*)\s*(\d{1,2})\s*일?$/);
+  const m = s.match(/^(\d{4})\s*(?:[./-]|년)\s*(\d{1,2})\s*(?:[./-]|월)\s*(\d{1,2})\s*(?:일|\.)?$/);
   if (!m) return null;
-  const [mo, d] = [Number(m[2]), Number(m[3])];
-  if (mo < 1 || mo > 12 || d < 1 || d > 31) return null;
-  return `${m[1]}-${String(mo).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
+  const key = `${m[1]}-${String(Number(m[2])).padStart(2, "0")}-${String(Number(m[3])).padStart(2, "0")}`;
+  return isRealDate(key) ? key : null;
 }
 
 export function normalizeBool(raw: string): boolean {

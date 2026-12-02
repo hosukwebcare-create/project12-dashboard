@@ -13,11 +13,11 @@ type Member = { id: string; name: string; seatNo: number | null; focusCare: bool
 
 const AUTO_VARS = ["이름", "지점", "좌석"];
 
-export function AlimtalkComposer({ templates, members, branchName, providerName }: { templates: Tpl[]; members: Member[]; branchName: string; providerName: string }) {
+export function AlimtalkComposer({ templates, members, branchName, providerName, initialPicked = [], pickedNote }: { templates: Tpl[]; members: Member[]; branchName: string; providerName: string; /** 미리 골라 둘 회원 (미납 안내 등) */ initialPicked?: string[]; pickedNote?: string }) {
   const [tplId, setTplId] = useState(templates[0]?.id ?? "");
-  const [group, setGroup] = useState<"all" | "focus" | "members">("all");
+  const [group, setGroup] = useState<"all" | "focus" | "members">(initialPicked.length ? "members" : "all");
   const [recipientType, setRecipientType] = useState<"member" | "guardian">("member");
-  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [picked, setPicked] = useState<Set<string>>(() => new Set(initialPicked));
   const [vars, setVars] = useState<Record<string, string>>({});
   const [state, action, pending] = useActionState<SendState, FormData>(sendAlimtalkAction, {});
   const tpl = templates.find((t) => t.id === tplId);
@@ -38,6 +38,7 @@ export function AlimtalkComposer({ templates, members, branchName, providerName 
   return (
     <form action={action} className="grid gap-4 lg:grid-cols-[1fr_22rem]">
       <div className="space-y-4">
+        {pickedNote ? <p className="rounded-md bg-accent/50 px-3 py-2 text-sm">{pickedNote}</p> : null}
         <Card>
           <CardHeader>
             <CardTitle>템플릿</CardTitle>

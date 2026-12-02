@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parseCsv } from "@/lib/rules/csv";
+import { parseCsv, parseTable } from "@/lib/rules/csv";
 import { normalizeDate, parsePeriod, splitNameSuffix, splitSchoolGrade, statusFromToken } from "@/lib/rules/import-parsers";
 
 describe("parseCsv", () => {
@@ -76,3 +76,23 @@ describe("import parsers", () => {
     expect(statusFromToken("")).toBeNull();
   });
 });
+
+describe("붙여넣은 표(탭 구분)", () => {
+  it("칸 안에 줄바꿈이 있어도 한 줄로 읽는다 (스프레드시트는 그런 칸을 따옴표로 감싸 복사한다)", () => {
+    const text = '성명\t메모\n홍길동\t"첫 줄\n둘째 줄"\n김철수\t메모';
+    expect(parseTable(text)).toEqual([
+      ["성명", "메모"],
+      ["홍길동", "첫 줄\n둘째 줄"],
+      ["김철수", "메모"],
+    ]);
+  });
+
+  it("머리글에 쉼표가 있어도 탭으로 나눈다", () => {
+    const text = "성명\t목표대학, 학과\n홍길동\t서울대, 경영";
+    expect(parseTable(text)).toEqual([
+      ["성명", "목표대학, 학과"],
+      ["홍길동", "서울대, 경영"],
+    ]);
+  });
+});
+

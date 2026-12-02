@@ -1,6 +1,6 @@
 "use server";
 
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { toMessage, type ActionState } from "@/lib/action-utils";
@@ -8,7 +8,7 @@ import { getCtx } from "@/lib/auth/ctx";
 import { upsertApplication, upsertRound } from "./repo";
 
 export async function upsertRoundAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     let id: string;
     try {
@@ -28,7 +28,7 @@ export async function upsertRoundAction(_p: ActionState, fd: FormData): Promise<
 }
 
 export async function upsertApplicationAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const roundId = String(fd.get("roundId") ?? "");
     try {

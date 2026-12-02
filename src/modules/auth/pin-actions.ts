@@ -6,7 +6,7 @@ import { toMessage, type ActionState } from "@/lib/action-utils";
 import { setSessionCookie } from "@/lib/auth/cookies";
 import { getCtx } from "@/lib/auth/ctx";
 import { clientIp, userAgentOf } from "@/lib/client-ip";
-import { withRequestRls } from "@/lib/rls";
+import { withActionRls } from "@/lib/rls";
 import { recordSecurityEvent } from "@/modules/security/events";
 import { createSession, revokeSession } from "@/modules/security/sessions";
 import { switchByPin } from "./pin";
@@ -16,7 +16,7 @@ import { switchByPin } from "./pin";
  * (PIN 을 알아낸 사람이 그 조교의 다른 지점 권한까지 쓰지 못하게).
  */
 export async function switchByPinAction(_p: ActionState, fd: FormData): Promise<ActionState> {
-  return withRequestRls(async () => {
+  return withActionRls(async () => {
     const ctx = await getCtx();
     const userId = String(fd.get("userId") ?? "");
     const pin = String(fd.get("pin") ?? "");

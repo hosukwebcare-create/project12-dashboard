@@ -120,6 +120,20 @@
       "when": 1791879891412,
       "tag": "0016_security_sessions",
       "breakpoints": true
+    },
+    {
+      "idx": 17,
+      "version": "7",
+      "when": 1796178942305,
+      "tag": "0017_outbox_retry_error_logs",
+      "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796180252794,
+      "tag": "0018_staff_rate_history",
+      "breakpoints": true
     }
   ]
 }

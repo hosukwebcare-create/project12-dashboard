@@ -1,3 +1,4 @@
+import { purgeErrorLogs } from "@/modules/errors/repo";
 import { purgeSecurityEvents } from "./events";
 import { purgeOldSessions } from "./sessions";
 
@@ -5,7 +6,7 @@ import { purgeOldSessions } from "./sessions";
 export const SECURITY_EVENT_RETENTION_DAYS = 365;
 
 /** 보관 배치에서 함께 돈다: 1년 지난 보안 기록, 끝난 지 30일 지난 세션 */
-export async function purgeSecurityRecords(now = new Date()): Promise<{ securityEvents: number; sessions: number }> {
-  const [securityEvents, sessions] = await Promise.all([purgeSecurityEvents(SECURITY_EVENT_RETENTION_DAYS, now), purgeOldSessions(now)]);
-  return { securityEvents, sessions };
+export async function purgeSecurityRecords(now = new Date()): Promise<{ securityEvents: number; sessions: number; errorLogs: number }> {
+  const [securityEvents, sessions, errorLogs] = await Promise.all([purgeSecurityEvents(SECURITY_EVENT_RETENTION_DAYS, now), purgeOldSessions(now), purgeErrorLogs(now)]);
+  return { securityEvents, sessions, errorLogs };
 }

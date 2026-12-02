@@ -16,7 +16,10 @@ RUN pnpm install --frozen-lockfile
 FROM base AS builder
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
-ENV NEXT_TELEMETRY_DISABLED=1
+# 배포 식별자(next.config.ts 의 deploymentId)로 쓴다. Railway 는 빌드 때 이 이름의 인자를 넣어 준다. 다른 곳은 --build-arg GIT_COMMIT=...
+ARG RAILWAY_GIT_COMMIT_SHA
+ARG GIT_COMMIT
+ENV NEXT_TELEMETRY_DISABLED=1 RAILWAY_GIT_COMMIT_SHA=$RAILWAY_GIT_COMMIT_SHA GIT_COMMIT=$GIT_COMMIT
 RUN pnpm build
 
 # ---- 마이그레이션 실행용 (docker compose 의 migrate 서비스, Cloud Run Job) ----

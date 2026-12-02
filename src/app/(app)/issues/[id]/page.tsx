@@ -100,7 +100,7 @@ async function IssueDetailPage({ params }: { params: Promise<{ id: string }> }) 
                 <input type="hidden" name="id" value={issue.id} />
                 <label className="text-xs text-muted-foreground">담당자</label>
                 <div className="flex gap-1">
-                  <select name="assignedTo" defaultValue={issue.assignedTo ?? ""} className="h-8 flex-1 rounded-md border bg-background px-2 text-sm">
+                  <select key={issue.assignedTo ?? ""} name="assignedTo" defaultValue={issue.assignedTo ?? ""} className="h-8 flex-1 rounded-md border bg-background px-2 text-sm">
                     <option value="">미지정</option>
                     {staff.map((u) => (
                       <option key={u.id} value={u.id}>

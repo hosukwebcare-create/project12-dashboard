@@ -4,7 +4,7 @@ import { useRouter } from "next/navigation";
 import { useState, useTransition } from "react";
 
 /** 월 집계 표의 시급 칸. 설정 화면으로 가지 않고 그 자리에서 고친다 — 칸을 벗어나면 저장된다 */
-export function InlineRate({ userId, name, value, save }: { userId: string; name: string; value: number | null; save: (input: { userId: string; hourlyRate: string }) => Promise<{ ok?: boolean; error?: string }> }) {
+export function InlineRate({ userId, name, value, month, save }: { userId: string; name: string; value: number | null; /** 고친 시급이 시작되는 달 */ month: string; save: (input: { userId: string; hourlyRate: string; month: string }) => Promise<{ ok?: boolean; error?: string }> }) {
   const [v, setV] = useState(value === null ? "" : String(value));
   const [state, setState] = useState<{ error?: string; ok?: boolean }>({});
   const [pending, startTransition] = useTransition();
@@ -22,7 +22,7 @@ export function InlineRate({ userId, name, value, save }: { userId: string; name
         onBlur={() => {
           if (v.replace(/[,\s원]/g, "") === (value === null ? "" : String(value))) return;
           startTransition(async () => {
-            const res = await save({ userId, hourlyRate: v });
+            const res = await save({ userId, hourlyRate: v, month });
             setState(res);
             // 예상 급여가 새 시급을 따라가도록 표를 다시 읽는다
             if (res.ok) router.refresh();

@@ -7,6 +7,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import type { ActionState } from "@/lib/action-utils";
+import { keepInput } from "@/lib/keep-input";
 import type { MemberDetail, SeatOccupancy } from "@/modules/members/repo";
 import { MEMBER_STATUSES, STATUS_LABEL, STUDENT_TYPES, TRACKS } from "@/modules/members/schema";
 import type { CustomFieldDef } from "@/modules/settings/repo";
@@ -28,7 +29,7 @@ export function MemberForm({ action, seats, member, submitLabel, customFields = 
   const e = member?.enrollments[0];
 
   return (
-    <form action={formAction} className="space-y-4">
+    <form onSubmit={keepInput(formAction)} className="space-y-4">
       {member ? <input type="hidden" name="id" value={member.id} /> : null}
 
       <Card>

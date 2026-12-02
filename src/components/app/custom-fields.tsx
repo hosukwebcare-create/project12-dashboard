@@ -28,6 +28,8 @@ export function CustomFields({ defs, values, className }: { defs: CustomFieldDef
           case "boolean":
             return (
               <div key={d.key} className="flex items-center gap-2 pt-6">
+                {/* 체크를 풀면 값이 안 간다. 빈 값을 함께 보내 "아니오"로 저장되게 한다 */}
+                <input type="hidden" name={id} value="" />
                 <input id={id} name={id} type="checkbox" className="size-4" defaultChecked={Boolean(v)} />
                 <Label htmlFor={id}>{d.label}</Label>
               </div>
@@ -52,6 +54,8 @@ export function CustomFields({ defs, values, className }: { defs: CustomFieldDef
               <div key={d.key}>
                 {label}
                 <div className="flex flex-wrap gap-3 pt-1">
+                  {/* 모두 풀면 이 칸의 키가 아예 안 가서 예전 선택이 남는다. 빈 값을 함께 보내 비울 수 있게 한다 */}
+                  <input type="hidden" name={id} value="" />
                   {d.options.map((o) => (
                     <label key={o} className="flex items-center gap-1 text-sm">
                       <input type="checkbox" name={id} value={o} defaultChecked={selected.includes(o)} className="size-4" />

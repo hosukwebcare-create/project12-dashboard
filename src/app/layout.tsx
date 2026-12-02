@@ -4,7 +4,9 @@ import { cn } from "@/lib/utils";
 
 export const metadata: Metadata = {
   title: { default: "Project 12 통합관리", template: "%s · Project 12" },
-  description: "관리형 스터디카페 통합관리 플랫폼",
+  description: "관리형 스터디카페 통합관리형 대시보드",
+  // 아이폰·아이패드에서 '홈 화면에 추가'했을 때 주소창 없이 앱처럼 뜨게 한다
+  appleWebApp: { capable: true, title: "Project 12", statusBarStyle: "default" },
 };
 
 export const viewport: Viewport = {

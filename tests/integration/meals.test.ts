@@ -1,7 +1,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { ForbiddenError, ValidationError } from "@/lib/errors";
 import { dailyOrders, getMealSettings, markSettlementPaid, monthGrid, monthlySettlement, setOrder, updateMealSettings } from "@/modules/meals/repo";
-import { createMember } from "@/modules/members/repo";
+import { changeStatus, createMember } from "@/modules/members/repo";
 import { seedTwoBranches } from "./helpers";
 import { resetDb } from "./setup";
 
@@ -97,5 +97,57 @@ describe("월 정산", () => {
     const after = await monthlySettlement(t.mgrCtx1, "2026-09");
     expect(after.rows.find((r) => r.memberId === t.a)).toMatchObject({ paidAt: "2026-10-02", paidAmount: 8000, balance: 0, note: "계좌이체" });
     await expect(markSettlementPaid(t.asstCtx1, { memberId: t.a, yearMonth: "2026-09", paidAt: "2026-10-02", paidAmount: 8000, note: null })).rejects.toThrow(ForbiddenError);
+  });
+});
+
+describe("식사 정산 정확도", () => {
+  beforeEach(resetDb);
+
+  it("그 달 주문을 모두 취소하면 정산에서도 0 이 된다 (예전에는 취소 전 금액이 미수로 남았다)", async () => {
+    const t = await seedMeals();
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-08", meal: "lunch", ordered: true }, NOW);
+    expect((await monthlySettlement(t.mgrCtx1, "2026-09")).totals).toEqual({ mealCount: 1, amount: 8000, paidAmount: 0 });
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-08", meal: "lunch", ordered: false }, NOW);
+    const st = await monthlySettlement(t.mgrCtx1, "2026-09");
+    expect(st.rows).toEqual([]);
+    expect(st.totals).toEqual({ mealCount: 0, amount: 0, paidAmount: 0 });
+  });
+
+  it("휴무일로 바뀐 날의 기존 주문은 식수표에 보이고 취소할 수 있다. 새 주문만 막는다", async () => {
+    const t = await seedMeals();
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-15", meal: "lunch", ordered: true }, NOW);
+    await updateMealSettings(t.mgrCtx1, { closedDates: ["2026-09-15"] });
+    const grid = await monthGrid(t.mgrCtx1, "2026-09", NOW);
+    expect(grid.days.find((d) => d.date === "2026-09-15")).toMatchObject({ lunch: false });
+    expect(grid.rows.find((r) => r.memberId === t.a)!.orders["2026-09-15"]).toMatchObject({ lunch: true });
+    await expect(setOrder(t.asstCtx1, { memberId: t.b, date: "2026-09-15", meal: "lunch", ordered: true }, NOW)).rejects.toThrow(/주문할 수 없/);
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-15", meal: "lunch", ordered: false }, NOW);
+    expect((await dailyOrders(t.mgrCtx1, "2026-09-15")).totals.lunch).toBe(0);
+  });
+
+  it("퇴원하면 아직 마감되지 않은 앞날 주문은 취소되고, 이미 먹은 식사는 정산과 식수표에 남는다", async () => {
+    const t = await seedMeals();
+    const now = new Date(2026, 8, 10, 10, 0); // 9/10 10:00
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-08", meal: "lunch", ordered: true }, NOW); // 이미 지난 식사
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-10", meal: "lunch", ordered: true }, NOW); // 오늘(마감됨)
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-16", meal: "lunch", ordered: true }, NOW); // 앞날
+    await changeStatus(t.mgrCtx1, t.a, "withdrawn", undefined, now);
+
+    expect((await dailyOrders(t.mgrCtx1, "2026-09-16")).totals.lunch).toBe(0);
+    expect((await dailyOrders(t.mgrCtx1, "2026-09-10")).totals.lunch).toBe(1);
+    const grid = await monthGrid(t.mgrCtx1, "2026-09", now);
+    // 퇴원했어도 이 달에 주문이 있으면 줄이 보여 합계와 맞는다
+    expect(grid.rows.find((r) => r.memberId === t.a)!.orders["2026-09-08"]).toMatchObject({ lunch: true });
+    expect((await monthlySettlement(t.mgrCtx1, "2026-09")).rows.find((r) => r.memberId === t.a)).toMatchObject({ mealCount: 2, amount: 16000 });
+  });
+
+  it("결제일만 넣고 결제액을 비우면 청구액을 받은 것으로 본다 (좌석 결제와 같은 규칙)", async () => {
+    const t = await seedMeals();
+    await setOrder(t.asstCtx1, { memberId: t.a, date: "2026-09-08", meal: "lunch", ordered: true }, NOW);
+    await monthlySettlement(t.mgrCtx1, "2026-09");
+    await markSettlementPaid(t.mgrCtx1, { memberId: t.a, yearMonth: "2026-09", paidAt: "2026-10-02", paidAmount: null, note: null });
+    expect((await monthlySettlement(t.mgrCtx1, "2026-09")).rows[0]).toMatchObject({ paidAmount: 8000, balance: 0 });
+    await expect(markSettlementPaid(t.mgrCtx1, { memberId: t.a, yearMonth: "2026-09", paidAt: "2026-02-30", paidAmount: null, note: null })).rejects.toThrow(/결제일/);
+    await expect(markSettlementPaid(t.mgrCtx1, { memberId: t.a, yearMonth: "2026-09", paidAt: null, paidAmount: Number.NaN, note: null })).rejects.toThrow(/결제액/);
   });
 });

@@ -128,4 +128,27 @@ describe("설정 · 감사 로그", () => {
     expect(rows[0].after).toMatchObject({ roundsPerDay: 9 });
     await expect(listAuditLogs(t.mentorCtx1)).rejects.toThrow(ForbiddenError);
   });
+
+  it("감사 로그를 대상·동작·행위자·기간·글자로 좁혀 찾는다", async () => {
+    const t = await seedTwoBranches();
+    await updateBranchSettings(t.mgrCtx1, { roundsPerDay: 9 });
+    const { createMember, changeStatus } = await import("@/modules/members/repo");
+    const m = await createMember(t.mgrCtx1, { name: "찾을사람", status: "enrolled", seatId: t.seats1[0].id, memberKind: "student", focusCare: false });
+    await changeStatus(t.hqCtx1, m, "withdrawn");
+    const { auditFacets } = await import("@/modules/settings/repo");
+
+    expect((await listAuditLogs(t.mgrCtx1, { entity: "member" })).map((r) => r.action).sort()).toEqual(["create", "status"]);
+    expect(await listAuditLogs(t.mgrCtx1, { entity: "member", action: "status" })).toHaveLength(1);
+    expect((await listAuditLogs(t.mgrCtx1, { actorId: t.users.hq.id })).map((r) => r.action)).toEqual(["status"]);
+    expect((await listAuditLogs(t.mgrCtx1, { q: "찾을사람" })).map((r) => r.action)).toEqual(["create"]);
+    expect(await listAuditLogs(t.mgrCtx1, { q: "100%_없는글" })).toEqual([]);
+    expect((await listAuditLogs(t.mgrCtx1, { q: "본사" })).map((r) => r.action)).toEqual(["status"]); // 행위자 이름
+    const today = new Date();
+    const key = `${today.getFullYear()}-${String(today.getMonth() + 1).padStart(2, "0")}-${String(today.getDate()).padStart(2, "0")}`;
+    expect(await listAuditLogs(t.mgrCtx1, { from: key, to: key })).toHaveLength(3);
+    expect(await listAuditLogs(t.mgrCtx1, { to: "2020-01-01" })).toEqual([]);
+    const f = await auditFacets(t.mgrCtx1);
+    expect(f.entities).toEqual(["branch", "member"]);
+    expect(f.actors.map((a) => a.name).sort()).toEqual(["본사", "지점장1"]);
+  });
 });
